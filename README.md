@@ -1,101 +1,194 @@
+<div align="center">
+
 # LoopEngine
 
-面向 Apple silicon 的 loop-transformer 推理引擎。权重按 loop 复用，KV cache 按 loop 管理，decode 阶段可以只保留最后一轮的 cache。
+**A loop-native inference engine for looped transformers on Apple silicon**
 
-通用 Transformer 运行时通常把循环展开成更深的层，或者为每一轮单独留一份 cache。LoopEngine 把循环本身当作执行单位：同一组权重常驻统一内存，cache 策略按 prefill / decode 分开选。
+Weights are reused across loops, the KV cache is managed per loop, and depth-1 self-speculative decoding (LoopSpec) produces exactly the same greedy tokens as full-depth decode.
 
-## 为什么要单独做
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![Apple silicon](https://img.shields.io/badge/Apple%20silicon-MLX%20%2F%20Metal-000000?logo=apple&logoColor=white)](pyproject.toml)
+[![MLX](https://img.shields.io/badge/MLX-%E2%89%A5%200.30-6E56CF)](pyproject.toml)
+[![Lossless greedy](https://img.shields.io/badge/greedy%20decode-lossless-047857)](docs/loopspec_r4.md)
+[![Tests](https://img.shields.io/badge/tests-13%20passed%20(Round%204)-2EA44F)](tests/test_engine.py)
 
-Loop transformer（Ouro、Huginn 这类）用较少参数换更深的计算。代价是：
+</div>
 
-- 每一轮都要再跑一遍共享 block，decode 延迟随 loop 数上升
-- 每一轮的 K/V 都不同，朴素 cache 随 loop 数线性变大
-- Apple silicon 的 decode 受内存带宽限制，多出来的 cache 读写会直接变慢
+## Benchmark highlights
 
-引擎里的对应做法：
+On `data/edge_suite.json` (batch = 1, greedy), Round 4 LoopEngine with depth-1 LoopSpec and the margin gate reaches **94.5 tok/s** on short chat, **90.6 tok/s** on GSM8K, and **107.4 tok/s** on long prefill. The mlx-lm baseline recorded earlier on the same suite is **71.2**, **67.9**, and **69.5 tok/s**. Every speculative output matched the compiled greedy baseline token for token.
 
-| 策略 | 行为 |
+![LoopEngine vs mlx-lm benchmark](docs/assets/benchmark_vs_mlx.png)
+
+### Decode throughput (tok/s)
+
+| Scenario | mlx-lm 0.32.2 + Ouro adapter | LoopEngine compiled baseline (Round 4 run) | LoopEngine Round 4 (depth-1 + margin gate 0.02) | R4 vs mlx-lm | R4 vs R4 baseline |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Short chat (mean of 4) | 71.2 | 71.3 | **94.5** | 1.33× | 1.33× |
+| Japan chat | not reported | 70.7 | **108.6** | — | 1.54× |
+| Rewrite chat | not reported | 71.7 | **89.2** | — | 1.24× |
+| GSM8K (mean of 4) | 67.9 | 70.2 | **90.6** | 1.33× | 1.29× |
+| Shared prefix (mean of 4) | not reported | 62.6 | **124.1** | — | 1.98× |
+| Long prefill | 69.5 | 74.1 | **107.4** | 1.55× | 1.45× |
+
+Sources: mlx-lm column from [`docs/edge_baseline.md`](docs/edge_baseline.md) (median decode tok/s). Round 4 columns from [`docs/loopspec_r4.md`](docs/loopspec_r4.md) and [`docs/loopspec_r4_gate.json`](docs/loopspec_r4_gate.json) (scenario rows are means of the per-prompt values). Speedups are computed from the rounded values in this table.
+
+> **Scope & methodology**
+>
+> - **Model:** `mlx-community/Ouro-1.4B-4bit` for both mlx-lm and LoopEngine, 4 loops, `full` cache.
+> - **Setup:** batch size 1, greedy decoding, suite `data/edge_suite.json`: four short chat turns, four GSM8K questions, four requests sharing one system prefix, and one longer prefill (197 tokens). The on-device baseline was measured on a virtual Apple M5 Pro with 10 GiB unified memory.
+> - **Lossless:** Round 4 reports that every speculative row matched the compiled greedy baseline token for token. Approximate modes (`decode_last`, `kv_int8`, early exit) are not part of this comparison.
+> - **Two different runs:** mlx-lm was measured in the earlier on-device baseline run and was **not** re-measured alongside Round 4. Its figures are medians; the Round 4 scenario figures are means. The Round 4 compiled baseline (71.3 / 70.2 / 74.1) sits close to mlx-lm (71.2 / 67.9 / 69.5), so it is shown next to mlx-lm as a same-suite reference. mlx-lm decode for the individual Japan and rewrite prompts and for the shared-prefix scenario is not recorded in the repo.
+> - **Known regression inside Round 4:** the margin gate lowered GSM8K prompt 1 from 106.7 tok/s (host depth 1) to 79.8 tok/s, still above its 68.8 tok/s baseline. No gated prompt fell below its baseline in that run.
+> - **Not benchmarked yet:** sampling temperatures above 0, batch sizes above 1, other models (Huginn), and suffix-retrieval drafting.
+
+### Progression across rounds
+
+![Optimization progression across Rounds 1–4](docs/assets/optimization_progression.png)
+
+| Scenario | Round 1 depth 1 | Round 2 depth 1 | Round 3 host depth 1 | Round 4 depth 1 + gate 0.02 |
+| --- | ---: | ---: | ---: | ---: |
+| Short chat | 78.7 (1.11×) | 79.0 (1.11×) | 74.6 (1.08×) | 94.5 (1.33×) |
+| GSM8K | 82.4 (1.17×) | 83.0 (1.19×) | 87.4 (1.30×) | 90.6 (1.29×) |
+| Shared prefix | 83.4 (1.32×) | 84.3 (1.30×) | 75.6 (1.26×) | 124.1 (1.98×) |
+| Long prefill | 94.0 (1.30×) | 96.5 (1.32×) | 100.4 (1.45×) | 107.4 (1.45×) |
+
+Each speedup is relative to the compiled baseline measured in the same round. Rounds were separate runs, so compare speedups rather than absolute tok/s across rounds. Sources: [`docs/loopspec_bench.md`](docs/loopspec_bench.md), [`docs/loopspec_r2.md`](docs/loopspec_r2.md), [`docs/loopspec_r3.md`](docs/loopspec_r3.md), [`docs/loopspec_r4.md`](docs/loopspec_r4.md).
+
+Before speculation, the on-device baseline brought LoopEngine level with mlx-lm: short chat went from 21.3 tok/s (and about 7 tok/s after the long prefill) to 70.3 tok/s, against 71.2 tok/s for mlx-lm. The fix was a per-plane 4D KV cache that grows in steps of 256, a compiled single-token decode step, and `mx.async_eval` sampling ([`docs/edge_baseline.md`](docs/edge_baseline.md)).
+
+## How it works
+
+```mermaid
+flowchart LR
+    P["Prompt"] --> R{"Radix prefix<br/>KV reuse"}
+    R -->|"suffix only"| PF["Chunked prefill<br/>per-loop KV planes"]
+    PF --> D["Depth-1 draft<br/>shallow loop"]
+    D --> G{"Margin gate<br/>top1 − top2 ≥ 0.02?"}
+    G -->|"yes"| V["Full-depth greedy<br/>verification"]
+    G -->|"no"| F["Finish token at<br/>full depth"]
+    V --> C["Commit tokens identical<br/>to greedy baseline"]
+    F --> C
+    C --> D
+```
+
+- **Loop-native MLX engine.** A looped transformer applies the same stack several times per token. LoopEngine treats the loop as the execution unit: one set of weights stays in unified memory, and the cache policy is chosen separately for prefill and decode. 4-bit weights go through `quantized_matmul` without dequantizing the whole model.
+- **Per-plane KV cache.** Each loop plane is a 4D buffer that grows in steps of 256 tokens, matching mlx-lm. This removed the long-context decode collapse caused by slicing a single 5D buffer.
+- **Radix prefix KV reuse.** Repeated requests reuse prefix KV stored on the edges of a radix tree, and only the unmatched suffix is prefilled. On the shared-prefix scenario, median time to first token dropped from 0.066 s to 0.037 s.
+- **LoopSpec depth-1 self-speculation.** A shallow loop drafts the next token and full-depth greedy verification accepts or rejects it, so committed tokens are identical to full-depth greedy decode. Side-branch KV lives in scratch slots instead of a copy of the main cache.
+- **Bucketed `mx.compile`.** The compiled branch loop is bucketed by active batch 1/2/3/4. On the rewrite prompt, one compiled branch loop costs 4.08 ms at active batch 1 and 6.55 ms at active batch 4.
+- **Margin gate.** The draft token, its top-1 probability, and the top1−top2 margin come back in one `mx.eval`. If the margin is below 0.02, the next shallow branch is not started and the current token finishes its remaining loops. This lifted the rewrite prompt from 73.3 tok/s (host depth 1) to 89.2 tok/s.
+
+### Cache policies
+
+| Policy | Behavior |
 | --- | --- |
-| `full` | 每一轮、每一层各留一份 KV，作为数值基线 |
-| `decode_last` | prefill 写满各轮；decode 只读写最后一轮。cache 大约降到 1/loops，输出是近似而不是逐 token 相同 |
-| `ring` | core 只保留固定数量的 slot，后续 loop 按模写入 |
-| `kv_int8` | 按 token 做对称 int8，降低统一内存带宽 |
+| `full` | Keeps KV for every loop and every layer; the numerical baseline |
+| `decode_last` | Prefill writes every loop; decode reads and writes only the last loop. Cache drops to roughly 1/loops, and output is approximate rather than token-identical |
+| `ring` | The core keeps a fixed number of slots; later loops write modulo that count |
+| `kv_int8` | Symmetric int8 per token, reducing unified-memory bandwidth |
 
-另外支持 Ouro 的 exit gate、Huginn 的 latent 变化提前退出，以及 prefill 分块，避免长提示一次占满内存。
+### Supported architectures
 
-重复请求可以用 radix tree 复用已经算过的前缀 KV。树的每条边保存该 token 段在各个 loop 平面上的 K/V。后一条请求只 prefill 没有命中的后缀。端侧基线见 `docs/edge_baseline.md`。
+- **Ouro-style:** looped full stack, sandwich RMSNorm, RoPE, SwiGLU, optional early-exit gate. Loads `ByteDance/Ouro-1.4B` and `mlx-community/Ouro-1.4B-4bit`.
+- **Huginn-style:** prelude → looped core (input re-injected each loop) → coda, interleaved RoPE, QK bias. Loads `tomg-group-umd/huginn-0125` (weights are about 15 GB and need enough unified memory).
+- **Built-in tiny model:** a byte-level Ouro-style model for local training, tests, and cache-policy comparisons.
 
-## 支持的结构
+## Quickstart
 
-- **Ouro 风格**：整栈循环，sandwich RMSNorm，RoPE，SwiGLU，可选 early-exit gate。可加载 `ByteDance/Ouro-1.4B` 和 `mlx-community/Ouro-1.4B-4bit`。
-- **Huginn 风格**：prelude → 循环 core（每轮重新注入输入）→ coda，交错 RoPE，QK bias。可加载 `tomg-group-umd/huginn-0125`（权重约 15 GB，需要足够的统一内存）。
-- **内置 tiny 模型**：byte 级 Ouro 结构，用来在本机训练、测试和看 cache 策略差异。
-
-计算走 MLX / Metal。4-bit 权重走 `quantized_matmul`，不必先反量化整模。
-
-## 安装
-
-需要 macOS 与 Apple silicon，Python 3.11+。
+Requires macOS on Apple silicon and Python 3.11+.
 
 ```bash
 python3 -m pip install -e ".[dev]"
 loopengine doctor
 ```
 
-## 使用
-
-训练内置模型：
+Train and run the built-in model:
 
 ```bash
 loopengine train-tiny --steps 800
 loopengine generate --model tiny --prompt "Loop transformers reuse" --loops 4 --cache full
-loopengine generate --model ouro-1.4b-4bit --prompt "What is 3+5?" --reuse-prefix
 ```
 
-拉取并运行 Ouro 4-bit：
+Download and run Ouro 4-bit:
 
 ```bash
 loopengine pull ouro-1.4b-4bit
 loopengine generate --model ouro-1.4b-4bit --prompt "The looped transformer" --chat --max-tokens 64
+loopengine generate --model ouro-1.4b-4bit --prompt "What is 3+5?" --reuse-prefix
 ```
 
-比较 cache 策略和 loop 深度：
+Compare cache policies and loop depth:
 
 ```bash
 loopengine bench --model tiny --max-tokens 24
 ```
 
-本机服务，默认只监听 `127.0.0.1`：
+Local server, bound to `127.0.0.1` by default:
 
 ```bash
 loopengine serve --model tiny --port 8080
 ```
 
-浏览器打开 `http://127.0.0.1:8080`。接口：
+Open `http://127.0.0.1:8080`. Endpoints:
 
 - `POST /v1/completions`
 - `POST /v1/chat/completions`
 
-请求体可以带 `loops`、`cache_policy`、`halt`、`halt_threshold`。
+Requests may include `loops`, `cache_policy`, `halt`, and `halt_threshold`.
 
-## 测试
+### Tests
 
 ```bash
 python3 -m pytest -q
 ```
 
-测试覆盖 cache 读写、int8 往返、带 cache 与不带 cache 的 logits 对齐、decode_last 的内存下降，以及 Huginn 小模型的 prefill/decode。
+The tests cover cache reads and writes, int8 round trips, logits agreement with and without cache, compiled decode against eager decode, speculative and gated speculative decode against greedy decode, lower cache memory with `decode_last`, radix prefix reuse, and Huginn prefill/decode. `docs/loopspec_r4.md` records `pytest -q tests/test_engine.py` passing 13 tests.
 
-## 目录
+### Reproducing benchmarks
+
+The benchmark scripts load the checkpoint from `models/hf/ouro-1.4b-4bit`, so pull it first.
+
+```bash
+# mlx-lm on the edge suite
+python3 scripts/edge_bench.py --engine mlx-lm --out /tmp/edge-mlx-lm.json
+
+# LoopEngine compiled baseline, with radix prefix reuse, or with speculation
+python3 scripts/edge_bench.py --engine loopengine --out /tmp/edge-loopengine.json
+python3 scripts/edge_bench.py --engine loopengine-reuse --out /tmp/edge-reuse.json
+python3 scripts/edge_bench.py --engine loopengine-spec --out /tmp/edge-spec.json
+
+# Round 4 suite comparison (writes docs/loopspec_r4_raw.json)
+python3 scripts/loopspec_r4_bench.py
+```
+
+`scripts/edge_bench.py` also accepts `--engine llama.cpp` and `--profile`. Speculation is configured through `GenerateConfig` fields (`speculate`, `spec_margin`, `draft_prefix`, and others) in `src/loopengine/config.py`; the `loopengine` command line does not expose a speculation flag. The committed `scripts/loopspec_r4_bench.py` runs the margins 0.05 and 0.10; the margin 0.02 results are stored in `docs/loopspec_r4_gate.json`.
+
+## Repository layout
 
 ```
-src/loopengine/   引擎
-data/             tiny 模型语料
-models/tiny-loop  训练后的内置权重
-models/hf/        pull 下来的检查点（不入库）
+src/loopengine/    engine (runtime, cache, radix prefix reuse, speculation, server)
+scripts/           edge-suite and LoopSpec benchmark scripts
+tests/             pytest suite
+data/              edge suite, GSM8K edge subset, tiny-model corpus
+models/tiny-loop/  trained built-in weights
+models/hf/         pulled checkpoints (not committed)
+docs/              benchmark reports, research notes, engineering notes
+docs/assets/       benchmark charts
 ```
 
-## Research & Notes
+## Benchmark reports
 
-- `docs/research/`：各轮论文调研报告（`round1_papers.md`、`round2_papers.md`、`round4_papers.md`、`round5_papers.md`）。
-- `docs/agent_notes/`：云端工程智能体留下的未提交工程笔记（decode 差距、超过 mlx-lm、GPU IO 与 KV、prefill 差距）。
+- [`docs/edge_baseline.md`](docs/edge_baseline.md): on-device baseline vs mlx-lm and llama.cpp, radix prefix reuse
+- [`docs/loopspec_bench.md`](docs/loopspec_bench.md): Round 1 LoopSpec decode
+- [`docs/loopspec_r2.md`](docs/loopspec_r2.md): Round 2 scratch-slot KV
+- [`docs/loopspec_r3.md`](docs/loopspec_r3.md): Round 3 device-side depth-1 speculation
+- [`docs/loopspec_r4.md`](docs/loopspec_r4.md): Round 4 compiled host depth-1 speculation and margin gate
+
+## Research & engineering notes
+
+- [`docs/research/round1_papers.md`](docs/research/round1_papers.md)
+- [`docs/research/round2_papers.md`](docs/research/round2_papers.md)
+- [`docs/research/round4_papers.md`](docs/research/round4_papers.md)
+- [`docs/research/round5_papers.md`](docs/research/round5_papers.md)
+- [`docs/agent_notes/`](docs/agent_notes/): decode gap, exceeding mlx-lm, GPU IO and KV, prefill gap
