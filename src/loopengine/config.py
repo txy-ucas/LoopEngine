@@ -23,6 +23,9 @@ class GenerateConfig:
     prefill_chunk: int = 256
     stop_on_eos: bool = True
     reuse_prefix: bool = False
+    speculate: bool = False
+    draft_depth: int = 1
+    second_draft: bool = False
 
     def validate(self) -> None:
         if self.cache_policy not in CACHE_POLICIES:
@@ -35,3 +38,5 @@ class GenerateConfig:
             raise ValueError("ring_slots must be >= 1")
         if self.prefill_chunk < 1:
             raise ValueError("prefill_chunk must be >= 1")
+        if self.draft_depth < 1:
+            raise ValueError("draft_depth must be >= 1")

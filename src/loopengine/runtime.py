@@ -84,6 +84,58 @@ class Engine:
             keys, values = cache.export_span(0, len(ids))
             self.prefix_cache.insert(ids, keys, values)
         cache.begin_decode()
+        use_spec = (
+            config.speculate
+            and config.temperature <= 0
+            and self.model.family == "ouro"
+            and config.halt == "off"
+            and config.cache_policy == "full"
+            and loops > config.draft_depth
+        )
+        if use_spec:
+            from loopengine.speculate import speculate_decode
+
+            t1 = time.perf_counter()
+            first = _sample(logits[0, -1], config)
+            generated, spec = speculate_decode(
+                self.model,
+                cache,
+                first,
+                config.max_tokens,
+                loops,
+                self.tokenizer.eos_id,
+                config.stop_on_eos,
+                draft_depth=config.draft_depth,
+                second_draft=config.second_draft,
+            )
+            decode_s = time.perf_counter() - t1
+            steps = max(1, spec.recurrent_steps)
+            return GenerateResult(
+                text=self.tokenizer.decode(generated),
+                token_ids=generated,
+                prompt_tokens=len(ids),
+                generated_tokens=len(generated),
+                prefill_s=prefill_s,
+                decode_s=decode_s,
+                loops=loops,
+                cache_policy=config.cache_policy,
+                cache_bytes=cache.memory_bytes(),
+                mean_loops=loops,
+                halt_count=halts,
+                reused_tokens=reused,
+                extras={
+                    "acceptance_rate": spec.acceptance_rate,
+                    "accepted_first": spec.accepted_first,
+                    "accepted_second": spec.accepted_second,
+                    "rejected": spec.rejected,
+                    "verified": spec.verified,
+                    "drafted": spec.drafted,
+                    "recurrent_steps": spec.recurrent_steps,
+                    "tokens_per_step": (max(0, len(generated) - 1) / steps),
+                    "max_branches": spec.max_branches,
+                },
+            )
+
         compiled = None
         offset = None
         if (

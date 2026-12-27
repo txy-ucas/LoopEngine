@@ -47,7 +47,23 @@ def run_loopengine(suite: dict, reuse: bool) -> dict:
     )
 
 
-def _loop_one(engine, prompt, max_tokens, chat, reuse):
+def run_loopengine_spec(suite: dict) -> dict:
+    from loopengine.config import GenerateConfig
+    from loopengine.runtime import Engine
+
+    engine = Engine.from_dir(ROOT / "models" / "hf" / "ouro-1.4b-4bit")
+    engine.generate(
+        "Hello there friend",
+        GenerateConfig(max_tokens=16, loops=4, seed=0, stop_on_eos=False, speculate=True),
+    )
+    return _run_suite(
+        suite,
+        lambda prompt, max_tokens, chat: _loop_one(engine, prompt, max_tokens, chat, False, speculate=True),
+        engine_name="loopengine-spec",
+    )
+
+
+def _loop_one(engine, prompt, max_tokens, chat, reuse, speculate=False):
     from loopengine.config import GenerateConfig
 
     result = engine.generate(
@@ -60,10 +76,12 @@ def _loop_one(engine, prompt, max_tokens, chat, reuse):
             seed=0,
             reuse_prefix=reuse,
             stop_on_eos=True,
+            speculate=speculate,
+            second_draft=False,
         ),
         chat=chat,
     )
-    return {
+    row = {
         "text": result.text,
         "prompt_tokens": result.prompt_tokens,
         "generated_tokens": result.generated_tokens,
@@ -71,6 +89,9 @@ def _loop_one(engine, prompt, max_tokens, chat, reuse):
         "decode_tok_s": result.decode_tok_s,
         "reused_tokens": result.reused_tokens,
     }
+    if speculate:
+        row.update(result.extras)
+    return row
 
 
 def run_mlx(suite: dict) -> dict:
@@ -252,7 +273,7 @@ def profile_decode() -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--engine", choices=["loopengine", "loopengine-reuse", "mlx-lm", "llama.cpp"])
+    parser.add_argument("--engine", choices=["loopengine", "loopengine-reuse", "loopengine-spec", "mlx-lm", "llama.cpp"])
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -270,6 +291,8 @@ def main() -> None:
         report = run_loopengine(suite, reuse=False)
     elif args.engine == "loopengine-reuse":
         report = run_loopengine(suite, reuse=True)
+    elif args.engine == "loopengine-spec":
+        report = run_loopengine_spec(suite)
     elif args.engine == "mlx-lm":
         report = run_mlx(suite)
     else:

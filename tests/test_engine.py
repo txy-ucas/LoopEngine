@@ -84,6 +84,24 @@ def test_compiled_decode_matches_eager(tiny_dir):
         token = mx.argmax(logits[0, -1]).reshape(1, 1).astype(mx.int32)
 
 
+def test_speculate_matches_greedy_decode(tiny_dir):
+    engine = Engine(load_model(tiny_dir), ByteTokenizer(), tiny_dir)
+    prompt = "loop cache please"
+    base = engine.generate(prompt, GenerateConfig(max_tokens=12, loops=4, seed=0, stop_on_eos=False))
+    one = engine.generate(
+        prompt,
+        GenerateConfig(max_tokens=12, loops=4, seed=0, stop_on_eos=False, speculate=True, second_draft=False),
+    )
+    two = engine.generate(
+        prompt,
+        GenerateConfig(max_tokens=12, loops=4, seed=0, stop_on_eos=False, speculate=True, second_draft=True),
+    )
+    assert one.token_ids == base.token_ids
+    assert two.token_ids == base.token_ids
+    assert one.extras["verified"] > 0
+    assert two.extras["verified"] > 0
+
+
 def test_decode_matches_full_forward(tiny_dir):
     model = load_model(tiny_dir)
     prompt = [3, 1, 4, 1, 5]
