@@ -1,0 +1,835 @@
+{
+  "modes": {
+    "baseline": [
+      {
+        "scenario": "short_chat",
+        "index": 0,
+        "prompt": "Reply with one sentence: what is a looped transformer?",
+        "tok_s": 68.75378403629738,
+        "tokens": 23,
+        "match": true,
+        "acceptance": null,
+        "steps": null
+      },
+      {
+        "scenario": "short_chat",
+        "index": 1,
+        "prompt": "Name the capital of Japan.",
+        "tok_s": 68.45635669540253,
+        "tokens": 9,
+        "match": true,
+        "acceptance": null,
+        "steps": null
+      },
+      {
+        "scenario": "short_chat",
+        "index": 2,
+        "prompt": "Rewrite in plain English: KV cache stores attention keys and values.",
+        "tok_s": 69.89924183165706,
+        "tokens": 11,
+        "match": true,
+        "acceptance": null,
+        "steps": null
+      },
+      {
+        "scenario": "short_chat",
+        "index": 3,
+        "prompt": "Answer yes or no: does decode usually wait on memory bandwidth?",
+        "tok_s": 68.62014024425451,
+        "tokens": 11,
+        "match": true,
+        "acceptance": null,
+        "steps": null
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 0,
+        "prompt": "Janet\u2019s ducks lay 16 eggs per day. She eats three for breakfast every morning an",
+        "tok_s": 69.74027571998039,
+        "tokens": 25,
+        "match": true,
+        "acceptance": null,
+        "steps": null
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 1,
+        "prompt": "A robe takes 2 bolts of blue fiber and half that much white fiber.  How many bol",
+        "tok_s": 63.645689234267074,
+        "tokens": 5,
+        "match": true,
+        "acceptance": null,
+        "steps": null
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 2,
+        "prompt": "Josh decides to try flipping a house.  He buys a house for $80,000 and then puts",
+        "tok_s": 70.11873299277518,
+        "tokens": 64,
+        "match": true,
+        "acceptance": null,
+        "steps": null
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 3,
+        "prompt": "James decides to run 3 sprints 3 times a week.  He runs 60 meters each sprint.  ",
+        "tok_s": 65.22799113647658,
+        "tokens": 5,
+        "match": true,
+        "acceptance": null,
+        "steps": null
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 0,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 2+2?",
+        "tok_s": 60.50956618426176,
+        "tokens": 2,
+        "match": true,
+        "acceptance": null,
+        "steps": null
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 1,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 3+5?",
+        "tok_s": 60.41520348563133,
+        "tokens": 2,
+        "match": true,
+        "acceptance": null,
+        "steps": null
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 2,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 9-4?",
+        "tok_s": 59.871203272746,
+        "tokens": 2,
+        "match": true,
+        "acceptance": null,
+        "steps": null
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 3,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 6*7?",
+        "tok_s": 60.19624094937696,
+        "tokens": 2,
+        "match": true,
+        "acceptance": null,
+        "steps": null
+      },
+      {
+        "scenario": "long_prefill",
+        "index": 0,
+        "prompt": "Summarize the following note in one sentence. A looped transformer stores one st",
+        "tok_s": 69.20566118417739,
+        "tokens": 16,
+        "match": true,
+        "acceptance": null,
+        "steps": null
+      }
+    ],
+    "host_d1": [
+      {
+        "scenario": "short_chat",
+        "index": 0,
+        "prompt": "Reply with one sentence: what is a looped transformer?",
+        "tok_s": 72.12127364000254,
+        "tokens": 23,
+        "match": true,
+        "acceptance": 0.6818181818181818,
+        "steps": 46
+      },
+      {
+        "scenario": "short_chat",
+        "index": 1,
+        "prompt": "Name the capital of Japan.",
+        "tok_s": 83.73540594205615,
+        "tokens": 9,
+        "match": true,
+        "acceptance": 0.875,
+        "steps": 14
+      },
+      {
+        "scenario": "short_chat",
+        "index": 2,
+        "prompt": "Rewrite in plain English: KV cache stores attention keys and values.",
+        "tok_s": 67.78442484868499,
+        "tokens": 11,
+        "match": true,
+        "acceptance": 0.6,
+        "steps": 25
+      },
+      {
+        "scenario": "short_chat",
+        "index": 3,
+        "prompt": "Answer yes or no: does decode usually wait on memory bandwidth?",
+        "tok_s": 74.60914979489597,
+        "tokens": 11,
+        "match": true,
+        "acceptance": 0.7,
+        "steps": 22
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 0,
+        "prompt": "Janet\u2019s ducks lay 16 eggs per day. She eats three for breakfast every morning an",
+        "tok_s": 77.00467225857226,
+        "tokens": 25,
+        "match": true,
+        "acceptance": 0.75,
+        "steps": 45
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 1,
+        "prompt": "A robe takes 2 bolts of blue fiber and half that much white fiber.  How many bol",
+        "tok_s": 97.27681721510467,
+        "tokens": 5,
+        "match": true,
+        "acceptance": 1.0,
+        "steps": 7
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 2,
+        "prompt": "Josh decides to try flipping a house.  He buys a house for $80,000 and then puts",
+        "tok_s": 104.90977054043098,
+        "tokens": 64,
+        "match": true,
+        "acceptance": 0.9365079365079365,
+        "steps": 78
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 3,
+        "prompt": "James decides to run 3 sprints 3 times a week.  He runs 60 meters each sprint.  ",
+        "tok_s": 70.32056247158128,
+        "tokens": 5,
+        "match": true,
+        "acceptance": 0.75,
+        "steps": 10
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 0,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 2+2?",
+        "tok_s": 72.0983782384112,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 1,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 3+5?",
+        "tok_s": 70.84954592359591,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 2,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 9-4?",
+        "tok_s": 78.04243658800877,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 3,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 6*7?",
+        "tok_s": 81.25594387301878,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "long_prefill",
+        "index": 0,
+        "prompt": "Summarize the following note in one sentence. A looped transformer stores one st",
+        "tok_s": 100.43669056988837,
+        "tokens": 16,
+        "match": true,
+        "acceptance": 1.0,
+        "steps": 18
+      }
+    ],
+    "device_k1": [
+      {
+        "scenario": "short_chat",
+        "index": 0,
+        "prompt": "Reply with one sentence: what is a looped transformer?",
+        "tok_s": 31.914912069242963,
+        "tokens": 23,
+        "match": true,
+        "acceptance": 0.6363636363636364,
+        "steps": 49
+      },
+      {
+        "scenario": "short_chat",
+        "index": 1,
+        "prompt": "Name the capital of Japan.",
+        "tok_s": 33.88223597174448,
+        "tokens": 9,
+        "match": true,
+        "acceptance": 0.75,
+        "steps": 17
+      },
+      {
+        "scenario": "short_chat",
+        "index": 2,
+        "prompt": "Rewrite in plain English: KV cache stores attention keys and values.",
+        "tok_s": 27.660905770894466,
+        "tokens": 11,
+        "match": true,
+        "acceptance": 0.6,
+        "steps": 25
+      },
+      {
+        "scenario": "short_chat",
+        "index": 3,
+        "prompt": "Answer yes or no: does decode usually wait on memory bandwidth?",
+        "tok_s": 29.834166082638585,
+        "tokens": 11,
+        "match": true,
+        "acceptance": 0.6,
+        "steps": 25
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 0,
+        "prompt": "Janet\u2019s ducks lay 16 eggs per day. She eats three for breakfast every morning an",
+        "tok_s": 21.004395175562255,
+        "tokens": 25,
+        "match": true,
+        "acceptance": 0.625,
+        "steps": 54
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 1,
+        "prompt": "A robe takes 2 bolts of blue fiber and half that much white fiber.  How many bol",
+        "tok_s": 35.76379071994882,
+        "tokens": 5,
+        "match": true,
+        "acceptance": 1.0,
+        "steps": 7
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 2,
+        "prompt": "Josh decides to try flipping a house.  He buys a house for $80,000 and then puts",
+        "tok_s": 32.71341763023212,
+        "tokens": 64,
+        "match": true,
+        "acceptance": 0.8412698412698413,
+        "steps": 96
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 3,
+        "prompt": "James decides to run 3 sprints 3 times a week.  He runs 60 meters each sprint.  ",
+        "tok_s": 19.031439279243337,
+        "tokens": 5,
+        "match": true,
+        "acceptance": 0.5,
+        "steps": 13
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 0,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 2+2?",
+        "tok_s": 33.75874015918354,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 1,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 3+5?",
+        "tok_s": 30.75464218618995,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 2,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 9-4?",
+        "tok_s": 33.19049857561467,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 3,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 6*7?",
+        "tok_s": 31.19546885815784,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "long_prefill",
+        "index": 0,
+        "prompt": "Summarize the following note in one sentence. A looped transformer stores one st",
+        "tok_s": 34.42192054677713,
+        "tokens": 16,
+        "match": true,
+        "acceptance": 1.0,
+        "steps": 18
+      }
+    ],
+    "device_k2": [
+      {
+        "scenario": "short_chat",
+        "index": 0,
+        "prompt": "Reply with one sentence: what is a looped transformer?",
+        "tok_s": 32.79593743889479,
+        "tokens": 23,
+        "match": true,
+        "acceptance": 0.6363636363636364,
+        "steps": 49
+      },
+      {
+        "scenario": "short_chat",
+        "index": 1,
+        "prompt": "Name the capital of Japan.",
+        "tok_s": 35.97979144638117,
+        "tokens": 9,
+        "match": true,
+        "acceptance": 0.75,
+        "steps": 17
+      },
+      {
+        "scenario": "short_chat",
+        "index": 2,
+        "prompt": "Rewrite in plain English: KV cache stores attention keys and values.",
+        "tok_s": 29.132207833247413,
+        "tokens": 11,
+        "match": true,
+        "acceptance": 0.6,
+        "steps": 25
+      },
+      {
+        "scenario": "short_chat",
+        "index": 3,
+        "prompt": "Answer yes or no: does decode usually wait on memory bandwidth?",
+        "tok_s": 30.408692887712878,
+        "tokens": 11,
+        "match": true,
+        "acceptance": 0.6,
+        "steps": 25
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 0,
+        "prompt": "Janet\u2019s ducks lay 16 eggs per day. She eats three for breakfast every morning an",
+        "tok_s": 22.707454466101726,
+        "tokens": 25,
+        "match": true,
+        "acceptance": 0.625,
+        "steps": 54
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 1,
+        "prompt": "A robe takes 2 bolts of blue fiber and half that much white fiber.  How many bol",
+        "tok_s": 29.62252742024946,
+        "tokens": 5,
+        "match": true,
+        "acceptance": 1.0,
+        "steps": 7
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 2,
+        "prompt": "Josh decides to try flipping a house.  He buys a house for $80,000 and then puts",
+        "tok_s": 35.55354249423418,
+        "tokens": 64,
+        "match": true,
+        "acceptance": 0.8412698412698413,
+        "steps": 96
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 3,
+        "prompt": "James decides to run 3 sprints 3 times a week.  He runs 60 meters each sprint.  ",
+        "tok_s": 18.628111007256344,
+        "tokens": 5,
+        "match": true,
+        "acceptance": 0.5,
+        "steps": 13
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 0,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 2+2?",
+        "tok_s": 30.365390693787063,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 1,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 3+5?",
+        "tok_s": 27.29121111382867,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 2,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 9-4?",
+        "tok_s": 28.54298752327898,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 3,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 6*7?",
+        "tok_s": 28.709335916978784,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "long_prefill",
+        "index": 0,
+        "prompt": "Summarize the following note in one sentence. A looped transformer stores one st",
+        "tok_s": 35.38183726061115,
+        "tokens": 16,
+        "match": true,
+        "acceptance": 1.0,
+        "steps": 18
+      }
+    ],
+    "device_k4": [
+      {
+        "scenario": "short_chat",
+        "index": 0,
+        "prompt": "Reply with one sentence: what is a looped transformer?",
+        "tok_s": 33.42761898473895,
+        "tokens": 23,
+        "match": true,
+        "acceptance": 0.6363636363636364,
+        "steps": 49
+      },
+      {
+        "scenario": "short_chat",
+        "index": 1,
+        "prompt": "Name the capital of Japan.",
+        "tok_s": 32.85752785340271,
+        "tokens": 9,
+        "match": true,
+        "acceptance": 0.75,
+        "steps": 17
+      },
+      {
+        "scenario": "short_chat",
+        "index": 2,
+        "prompt": "Rewrite in plain English: KV cache stores attention keys and values.",
+        "tok_s": 27.721794523772573,
+        "tokens": 11,
+        "match": true,
+        "acceptance": 0.6,
+        "steps": 25
+      },
+      {
+        "scenario": "short_chat",
+        "index": 3,
+        "prompt": "Answer yes or no: does decode usually wait on memory bandwidth?",
+        "tok_s": 29.151930586562013,
+        "tokens": 11,
+        "match": true,
+        "acceptance": 0.6,
+        "steps": 25
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 0,
+        "prompt": "Janet\u2019s ducks lay 16 eggs per day. She eats three for breakfast every morning an",
+        "tok_s": 22.636528543478395,
+        "tokens": 25,
+        "match": true,
+        "acceptance": 0.625,
+        "steps": 54
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 1,
+        "prompt": "A robe takes 2 bolts of blue fiber and half that much white fiber.  How many bol",
+        "tok_s": 25.936524723544803,
+        "tokens": 5,
+        "match": true,
+        "acceptance": 1.0,
+        "steps": 7
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 2,
+        "prompt": "Josh decides to try flipping a house.  He buys a house for $80,000 and then puts",
+        "tok_s": 35.84869079811796,
+        "tokens": 64,
+        "match": true,
+        "acceptance": 0.8412698412698413,
+        "steps": 96
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 3,
+        "prompt": "James decides to run 3 sprints 3 times a week.  He runs 60 meters each sprint.  ",
+        "tok_s": 15.48783585369593,
+        "tokens": 5,
+        "match": true,
+        "acceptance": 0.5,
+        "steps": 13
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 0,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 2+2?",
+        "tok_s": 23.423523659206133,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 1,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 3+5?",
+        "tok_s": 23.232480169043757,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 2,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 9-4?",
+        "tok_s": 21.72432294747184,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 3,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 6*7?",
+        "tok_s": 20.89020103032366,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "long_prefill",
+        "index": 0,
+        "prompt": "Summarize the following note in one sentence. A looped transformer stores one st",
+        "tok_s": 29.970198365250496,
+        "tokens": 16,
+        "match": true,
+        "acceptance": 1.0,
+        "steps": 18
+      }
+    ],
+    "device_k8": [
+      {
+        "scenario": "short_chat",
+        "index": 0,
+        "prompt": "Reply with one sentence: what is a looped transformer?",
+        "tok_s": 29.135608282413997,
+        "tokens": 23,
+        "match": true,
+        "acceptance": 0.6363636363636364,
+        "steps": 49
+      },
+      {
+        "scenario": "short_chat",
+        "index": 1,
+        "prompt": "Name the capital of Japan.",
+        "tok_s": 20.88360466553092,
+        "tokens": 9,
+        "match": true,
+        "acceptance": 0.75,
+        "steps": 17
+      },
+      {
+        "scenario": "short_chat",
+        "index": 2,
+        "prompt": "Rewrite in plain English: KV cache stores attention keys and values.",
+        "tok_s": 21.107875636233675,
+        "tokens": 11,
+        "match": true,
+        "acceptance": 0.6,
+        "steps": 25
+      },
+      {
+        "scenario": "short_chat",
+        "index": 3,
+        "prompt": "Answer yes or no: does decode usually wait on memory bandwidth?",
+        "tok_s": 22.267332328723516,
+        "tokens": 11,
+        "match": true,
+        "acceptance": 0.6,
+        "steps": 25
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 0,
+        "prompt": "Janet\u2019s ducks lay 16 eggs per day. She eats three for breakfast every morning an",
+        "tok_s": 20.992548694839222,
+        "tokens": 25,
+        "match": true,
+        "acceptance": 0.625,
+        "steps": 54
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 1,
+        "prompt": "A robe takes 2 bolts of blue fiber and half that much white fiber.  How many bol",
+        "tok_s": 16.93422029134976,
+        "tokens": 5,
+        "match": true,
+        "acceptance": 1.0,
+        "steps": 7
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 2,
+        "prompt": "Josh decides to try flipping a house.  He buys a house for $80,000 and then puts",
+        "tok_s": 35.396663061762354,
+        "tokens": 64,
+        "match": true,
+        "acceptance": 0.8412698412698413,
+        "steps": 96
+      },
+      {
+        "scenario": "gsm8k",
+        "index": 3,
+        "prompt": "James decides to run 3 sprints 3 times a week.  He runs 60 meters each sprint.  ",
+        "tok_s": 12.907924024316205,
+        "tokens": 5,
+        "match": true,
+        "acceptance": 0.5,
+        "steps": 13
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 0,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 2+2?",
+        "tok_s": 10.982649741729023,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 1,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 3+5?",
+        "tok_s": 10.470781574597998,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 2,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 9-4?",
+        "tok_s": 12.115142361481393,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "shared_prefix",
+        "index": 3,
+        "prompt": "You are a local assistant running on a Mac. Keep answers short. What is 6*7?",
+        "tok_s": 9.67802816522951,
+        "tokens": 2,
+        "match": true,
+        "acceptance": 0.0,
+        "steps": 4
+      },
+      {
+        "scenario": "long_prefill",
+        "index": 0,
+        "prompt": "Summarize the following note in one sentence. A looped transformer stores one st",
+        "tok_s": 23.859171229901193,
+        "tokens": 16,
+        "match": true,
+        "acceptance": 1.0,
+        "steps": 18
+      }
+    ]
+  },
+  "profile": {
+    "device": [
+      {
+        "chunk_k": 1,
+        "total_s": 0.37661962499987567,
+        "build_s": 0.030557169001440343,
+        "read_wait_s": 0.0007437090034727589,
+        "read_wait_frac": 0.001974695300259524,
+        "steps_submitted": 25
+      },
+      {
+        "chunk_k": 2,
+        "total_s": 0.3436946249994435,
+        "build_s": 0.026439789998221386,
+        "read_wait_s": 0.0004186239993941854,
+        "read_wait_frac": 0.0012180114815437198,
+        "steps_submitted": 26
+      },
+      {
+        "chunk_k": 4,
+        "total_s": 0.38898170800075604,
+        "build_s": 0.022458831999756512,
+        "read_wait_s": 0.00013850100094714435,
+        "read_wait_frac": 0.0003560604473125383,
+        "steps_submitted": 28
+      },
+      {
+        "chunk_k": 8,
+        "total_s": 0.47219008399952145,
+        "build_s": 0.022909207998054626,
+        "read_wait_s": 7.712499973422382e-05,
+        "read_wait_frac": 0.00016333464498229907,
+        "steps_submitted": 32
+      }
+    ],
+    "host_decode_s": 0.17951433300004283,
+    "host_read_wait_s": 0.16643845700127713,
+    "host_read_wait_frac": 0.9271597104239996
+  }
+}

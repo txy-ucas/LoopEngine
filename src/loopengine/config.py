@@ -27,6 +27,7 @@ class GenerateConfig:
     draft_depth: int = 1
     second_draft: bool = False
     spec_k: int = 4
+    device_spec: bool = False
 
     def validate(self) -> None:
         if self.cache_policy not in CACHE_POLICIES:

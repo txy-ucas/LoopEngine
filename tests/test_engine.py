@@ -102,6 +102,52 @@ def test_speculate_matches_greedy_decode(tiny_dir):
     assert two.extras["verified"] > 0
 
 
+def test_device_speculate_matches_greedy_decode(tiny_dir):
+    engine = Engine(load_model(tiny_dir), ByteTokenizer(), tiny_dir)
+    prompt = "loop cache please"
+    base = engine.generate(prompt, GenerateConfig(max_tokens=12, loops=4, seed=0, stop_on_eos=False))
+    runs = [
+        engine.generate(
+            prompt,
+            GenerateConfig(
+                max_tokens=12,
+                loops=4,
+                seed=0,
+                stop_on_eos=False,
+                speculate=True,
+                device_spec=True,
+                spec_k=4,
+            ),
+        ).token_ids
+        for _ in range(3)
+    ]
+    assert runs[0] == base.token_ids
+    assert runs[1] == runs[0]
+    assert runs[2] == runs[0]
+
+
+def test_japan_device_speculate_matches_greedy():
+    model_dir = Path(__file__).resolve().parents[1] / "models" / "hf" / "ouro-1.4b-4bit"
+    if not (model_dir / "config.json").exists():
+        pytest.skip("Ouro weights are not present")
+    engine = Engine.from_dir(model_dir)
+    prompt = "Name the capital of Japan."
+    base = engine.generate(prompt, GenerateConfig(max_tokens=24, loops=4, seed=0), chat=True)
+    assert base.token_ids[:4] == [504, 3575, 282, 3085]
+    runs = [
+        engine.generate(
+            prompt,
+            GenerateConfig(max_tokens=24, loops=4, seed=0, speculate=True, device_spec=True, spec_k=4),
+            chat=True,
+        ).token_ids
+        for _ in range(3)
+    ]
+    assert runs[0] == base.token_ids
+    assert runs[1] == base.token_ids
+    assert runs[2] == base.token_ids
+    assert runs[0][4] == 314
+
+
 def test_decode_matches_full_forward(tiny_dir):
     model = load_model(tiny_dir)
     prompt = [3, 1, 4, 1, 5]

@@ -93,21 +93,36 @@ class Engine:
             and loops > config.draft_depth
         )
         if use_spec:
-            from loopengine.speculate import speculate_decode
-
             t1 = time.perf_counter()
             first = _sample(logits[0, -1], config)
-            generated, spec = speculate_decode(
-                self.model,
-                cache,
-                first,
-                config.max_tokens,
-                loops,
-                self.tokenizer.eos_id,
-                config.stop_on_eos,
-                draft_depth=config.draft_depth,
-                second_draft=config.second_draft,
-            )
+            if config.device_spec:
+                from loopengine.spec_run import device_decode
+
+                generated, spec = device_decode(
+                    self.model,
+                    cache,
+                    first,
+                    config.max_tokens,
+                    loops,
+                    self.tokenizer.eos_id,
+                    config.stop_on_eos,
+                    config.draft_depth,
+                    config.spec_k,
+                )
+            else:
+                from loopengine.speculate import speculate_decode
+
+                generated, spec = speculate_decode(
+                    self.model,
+                    cache,
+                    first,
+                    config.max_tokens,
+                    loops,
+                    self.tokenizer.eos_id,
+                    config.stop_on_eos,
+                    draft_depth=config.draft_depth,
+                    second_draft=config.second_draft,
+                )
             decode_s = time.perf_counter() - t1
             steps = max(1, spec.recurrent_steps)
             return GenerateResult(
