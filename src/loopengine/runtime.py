@@ -84,23 +84,52 @@ class Engine:
             keys, values = cache.export_span(0, len(ids))
             self.prefix_cache.insert(ids, keys, values)
         cache.begin_decode()
+        compiled = None
+        offset = None
+        if (
+            self.model.family == "ouro"
+            and config.halt == "off"
+            and config.cache_policy != "kv_int8"
+        ):
+            compiled = self.model.compile_ouro_decode(cache, loops)
+            offset = mx.array(cache.offset, dtype=mx.int32)
 
         generated: list[int] = []
         decode_loops = loops_ran
         t1 = time.perf_counter()
-        next_id = _sample(logits[0, -1], config)
-        for _ in range(config.max_tokens):
+        # Keep the sampled token on device and start the next forward before
+        # the host waits, matching mlx-lm's async_eval decode pipeline.
+        token = _sample_array(logits[0, -1], config)
+        mx.async_eval(token)
+        for i in range(config.max_tokens):
+            next_token = None
+            stats = None
+            if i + 1 < config.max_tokens:
+                step = token.reshape(1, 1)
+                if compiled is not None:
+                    logits, cache.keys, cache.values = compiled(
+                        step, offset, cache.keys, cache.values
+                    )
+                    offset = offset + 1
+                    cache.advance(1)
+                    stats = _compiled_stats(loops)
+                else:
+                    logits, stats = self.model.forward(
+                        step, cache, loops, halt=config.halt, halt_threshold=config.halt_threshold
+                    )
+                next_token = _sample_array(logits[0, -1], config)
+                mx.async_eval(next_token)
+            mx.eval(token)
+            next_id = int(token.item())
             generated.append(next_id)
+            if stats is not None:
+                decode_loops += stats.loops_ran
+                halts += int(stats.halted)
             if config.stop_on_eos and self.tokenizer.eos_id is not None and next_id == self.tokenizer.eos_id:
                 break
-            step = mx.array([[next_id]], dtype=mx.int32)
-            logits, stats = self.model.forward(
-                step, cache, loops, halt=config.halt, halt_threshold=config.halt_threshold
-            )
-            mx.eval(logits)
-            decode_loops += stats.loops_ran
-            halts += int(stats.halted)
-            next_id = _sample(logits[0, -1], config)
+            if next_token is None:
+                break
+            token = next_token
         decode_s = time.perf_counter() - t1
         steps = max(1, 1 + max(0, len(generated) - 1))
         return GenerateResult(
@@ -134,14 +163,26 @@ class Engine:
         return logits, loops_ran, halts
 
 
+def _compiled_stats(loops: int):
+    from loopengine.model import StepStats
+
+    return StepStats(loops_ran=loops, halted=False)
+
+
 def _sample(logits: mx.array, config: GenerateConfig) -> int:
+    token = _sample_array(logits, config)
+    mx.eval(token)
+    return int(token.item())
+
+
+def _sample_array(logits: mx.array, config: GenerateConfig) -> mx.array:
     if config.temperature <= 0:
-        return int(mx.argmax(logits).item())
+        return mx.argmax(logits).astype(mx.int32)
     scaled = logits.astype(mx.float32) / config.temperature
     if config.top_p < 1.0:
         scaled = _top_p_filter(scaled, config.top_p)
     probs = mx.softmax(scaled, axis=-1)
-    return int(mx.random.categorical(mx.log(probs + 1e-12)).item())
+    return mx.random.categorical(mx.log(probs + 1e-12)).astype(mx.int32)
 
 
 def _top_p_filter(logits: mx.array, top_p: float) -> mx.array:

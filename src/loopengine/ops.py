@@ -81,7 +81,7 @@ class Embedding:
         )
 
 
-def rope(x: mx.array, head_dim: int, theta: float, offset: int, traditional: bool) -> mx.array:
+def rope(x: mx.array, head_dim: int, theta: float, offset, traditional: bool) -> mx.array:
     return mx.fast.rope(
         x,
         head_dim,

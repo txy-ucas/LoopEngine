@@ -117,6 +117,54 @@ class LoopModel:
         logits, _ = self.forward(ids, cache, loops=loops, halt="off")
         return logits
 
+    def compile_ouro_decode(self, cache: LoopKVCache, loops: int):
+        """Return a compiled single-token Ouro step.
+
+        Cache buffers are explicit inputs and outputs. mx.compile rejects the
+        in-place Python cache updates used by the eager path, and a closure over
+        those buffers bakes the first offset into the graph.
+        """
+        if self.family != "ouro":
+            raise ValueError("compiled decode is implemented for Ouro")
+        if cache.policy == "kv_int8":
+            raise ValueError("compiled decode keeps the eager path for kv_int8")
+        cache.allocate_fixed()
+        model = self
+        capacity = cache.capacity
+        n_planes = cache.n_planes
+
+        def step(token, offset, keys, values):
+            logits, keys, values = model._decode_ouro_compiled(
+                token, offset, keys, values, cache, loops, capacity
+            )
+            return logits, keys, values
+
+        return mx.compile(step)
+
+    def _decode_ouro_compiled(self, token, offset, keys, values, cache, loops, capacity):
+        cfg = self.config
+        eps = float(cfg.get("rms_norm_eps", 1e-6))
+        theta = float(cfg.get("rope_theta", 10000.0))
+        h = self.embed(token).astype(self.dtype)
+        n_layers = len(self.layers)
+        last_loop = loops - 1
+        keys = list(keys)
+        values = list(values)
+        for step in range(loops):
+            commit = True
+            if cache.policy == "decode_last" and cache.phase == "decode" and step != last_loop:
+                commit = False
+            for layer_i, layer in enumerate(self.layers):
+                logical = step * n_layers + layer_i
+                plane = cache.plane_for(logical)
+                h, keys[plane], values[plane] = _ouro_block_compiled(
+                    h, layer, keys[plane], values[plane], offset, capacity,
+                    theta, eps, self.n_heads, self.n_kv_heads, self.head_dim, commit,
+                )
+            h = rms_norm(h, self.final_norm, eps)
+        logits = self.lm_head(h)
+        return logits, keys, values
+
     def forward(
         self,
         ids: mx.array,
@@ -249,6 +297,43 @@ def _concat_last(a: mx.array, b: mx.array) -> mx.array:
 def _init_state(embeds: mx.array, std: float, scale: float) -> mx.array:
     noise = mx.random.truncated_normal(-3.0, 3.0, embeds.shape) * std
     return (noise * scale).astype(embeds.dtype)
+
+
+def _ouro_block_compiled(h, layer, key, value, offset, capacity, theta, eps, n_heads, n_kv, head_dim, commit):
+    from loopengine.ops import rope
+
+    residual = h
+    x = rms_norm(h, layer.n1, eps)
+    batch, seq, _ = x.shape
+    q = layer.q_proj(x).reshape(batch, seq, n_heads, head_dim)
+    k = layer.k_proj(x).reshape(batch, seq, n_kv, head_dim)
+    v = layer.v_proj(x).reshape(batch, seq, n_kv, head_dim)
+    q = q.transpose(0, 2, 1, 3)
+    k = k.transpose(0, 2, 1, 3)
+    v = v.transpose(0, 2, 1, 3)
+    q = rope(q, head_dim, theta, offset, False)
+    k = rope(k, head_dim, theta, offset, False)
+    start = offset.reshape(1) if offset.ndim == 0 else offset
+    written_k = mx.slice_update(key, k.astype(key.dtype), start_indices=start, axes=(2,))
+    written_v = mx.slice_update(value, v.astype(value.dtype), start_indices=start, axes=(2,))
+    if commit:
+        key, value = written_k, written_v
+        attn_k, attn_v = key, value
+    else:
+        attn_k, attn_v = written_k, written_v
+    mask = mx.arange(capacity) <= offset
+    out = mx.fast.scaled_dot_product_attention(
+        q, attn_k, attn_v, scale=head_dim**-0.5, mask=mask
+    )
+    out = out.transpose(0, 2, 1, 3).reshape(batch, seq, n_heads * head_dim)
+    x = layer.o_proj(out)
+    x = rms_norm(x, layer.n2, eps)
+    h = residual + x
+    residual = h
+    x = rms_norm(h, layer.n3, eps)
+    x = swiglu(x, layer.gate_proj, layer.up_proj, layer.down_proj)
+    x = rms_norm(x, layer.n4, eps)
+    return residual + x, key, value
 
 
 def _ouro_block(h, layer, cache, logical, offset, theta, eps, n_heads, n_kv, head_dim, commit):

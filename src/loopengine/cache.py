@@ -3,11 +3,17 @@
 A looped transformer stores a separate K/V plane for every recurrent visit.
 Decode on Apple silicon is bandwidth-bound, so the cache policy decides how
 many of those planes stay resident while tokens are generated.
+
+Each plane grows in steps of 256 tokens, matching mlx-lm's KVCache. A single
+5D buffer made every decode write scale with the allocated sequence capacity,
+so a longer prompt slowed every later token even when the live prefix was short.
 """
 
 from __future__ import annotations
 
 import mlx.core as mx
+
+STEP = 256
 
 
 def _nbytes(arr: mx.array) -> int:
@@ -42,6 +48,7 @@ class LoopKVCache:
         self.ring_slots = ring_slots
         self.max_seq = max_seq
         self.offset = 0
+        self.capacity = 0
         self.phase = "prefill"
         self.compacted = False
         self.trained_loops = n_loops
@@ -50,18 +57,17 @@ class LoopKVCache:
         self.n_kv_heads = n_kv_heads
         self.head_dim = head_dim
         self.n_planes = n_planes
-        self.keys = mx.zeros((n_planes, batch, n_kv_heads, max_seq, head_dim), dtype=dtype)
-        self.values = mx.zeros((n_planes, batch, n_kv_heads, max_seq, head_dim), dtype=dtype)
-        self.k_scale = None
-        self.v_scale = None
+        self.keys: list[mx.array | None] = [None] * n_planes
+        self.values: list[mx.array | None] = [None] * n_planes
+        self.keys_q: list[mx.array | None] | None = None
+        self.values_q: list[mx.array | None] | None = None
+        self.k_scale: list[mx.array | None] | None = None
+        self.v_scale: list[mx.array | None] | None = None
         if policy == "kv_int8":
-            self.keys_q = mx.zeros((n_planes, batch, n_kv_heads, max_seq, head_dim), dtype=mx.int8)
-            self.values_q = mx.zeros((n_planes, batch, n_kv_heads, max_seq, head_dim), dtype=mx.int8)
-            self.k_scale = mx.ones((n_planes, batch, n_kv_heads, max_seq, 1), dtype=mx.float32)
-            self.v_scale = mx.ones((n_planes, batch, n_kv_heads, max_seq, 1), dtype=mx.float32)
-        else:
-            self.keys_q = None
-            self.values_q = None
+            self.keys_q = [None] * n_planes
+            self.values_q = [None] * n_planes
+            self.k_scale = [None] * n_planes
+            self.v_scale = [None] * n_planes
 
     def memory_bytes(self) -> int:
         if self.policy == "kv_int8":
@@ -74,10 +80,13 @@ class LoopKVCache:
         return elems * 2 * int(self.dtype.size)
 
     def allocated_bytes(self) -> int:
-        total = _nbytes(self.keys) + _nbytes(self.values)
-        if self.keys_q is not None:
-            total += _nbytes(self.keys_q) + _nbytes(self.values_q)
-            total += _nbytes(self.k_scale) + _nbytes(self.v_scale)
+        total = 0
+        for plane in range(self.n_planes):
+            if self.keys[plane] is not None:
+                total += _nbytes(self.keys[plane]) + _nbytes(self.values[plane])
+            if self.keys_q is not None and self.keys_q[plane] is not None:
+                total += _nbytes(self.keys_q[plane]) + _nbytes(self.values_q[plane])
+                total += _nbytes(self.k_scale[plane]) + _nbytes(self.v_scale[plane])
         return total
 
     def plane_for(self, logical: int, loop: int | None = None) -> int:
@@ -89,7 +98,6 @@ class LoopKVCache:
             if self.policy == "ring":
                 step = step % self.ring_slots
             return step * self.n_layers + layer
-        # Huginn logical planes: prelude, then one plane group per core step, then coda.
         if logical < self.prelude:
             return logical
         coda_start = self.prelude + self.trained_loops * self.core_layers
@@ -123,32 +131,36 @@ class LoopKVCache:
             self._compact_to_last()
         self.phase = "decode"
 
+    def allocate_fixed(self) -> None:
+        """Materialize every plane at max_seq so a compiled decode step sees fixed shapes."""
+        self._ensure(self.max_seq)
+        self._eval_storage()
+
     def _compact_to_last(self) -> None:
         """Drop non-final loop planes after prefill. Decode reads the last loop."""
         if self.family == "ouro":
             last = (self.trained_loops - 1) * self.n_layers
             keep = self.n_layers
-            src = slice(last, last + keep)
-            self.keys = mx.contiguous(self.keys[src])
-            self.values = mx.contiguous(self.values[src])
-            self.n_planes = keep
+            self._keep_planes(list(range(last, last + keep)))
         else:
             last = self.prelude + (self.trained_loops - 1) * self.core_layers
-            keep_core = self.core_layers
-            new_planes = self.prelude + keep_core + self.coda
-            new_k = mx.zeros((new_planes, self.batch, self.n_kv_heads, self.max_seq, self.head_dim), dtype=self.dtype)
-            new_v = mx.zeros_like(new_k)
-            new_k[: self.prelude] = self.keys[: self.prelude]
-            new_v[: self.prelude] = self.values[: self.prelude]
-            new_k[self.prelude : self.prelude + keep_core] = self.keys[last : last + keep_core]
-            new_v[self.prelude : self.prelude + keep_core] = self.values[last : last + keep_core]
+            keep = list(range(self.prelude))
+            keep += list(range(last, last + self.core_layers))
             coda_src = self.prelude + self.trained_loops * self.core_layers
-            new_k[self.prelude + keep_core :] = self.keys[coda_src : coda_src + self.coda]
-            new_v[self.prelude + keep_core :] = self.values[coda_src : coda_src + self.coda]
-            self.keys, self.values = new_k, new_v
-            self.n_planes = new_planes
+            keep += list(range(coda_src, coda_src + self.coda))
+            self._keep_planes(keep)
         self.compacted = True
-        mx.eval(self.keys, self.values)
+        self._eval_storage()
+
+    def _keep_planes(self, indices: list[int]) -> None:
+        self.keys = [self.keys[i] for i in indices]
+        self.values = [self.values[i] for i in indices]
+        if self.keys_q is not None:
+            self.keys_q = [self.keys_q[i] for i in indices]
+            self.values_q = [self.values_q[i] for i in indices]
+            self.k_scale = [self.k_scale[i] for i in indices]
+            self.v_scale = [self.v_scale[i] for i in indices]
+        self.n_planes = len(indices)
 
     def attend(
         self,
@@ -205,32 +217,71 @@ class LoopKVCache:
         for plane, (k, v) in enumerate(zip(keys, values)):
             self._write(plane, k, v, 0)
         self.offset = length
-        mx.eval(self.keys, self.values)
+        self._eval_storage()
+
+    def _ensure(self, end: int) -> None:
+        if end <= self.capacity:
+            return
+        new_cap = ((end + STEP - 1) // STEP) * STEP
+        if new_cap > self.max_seq:
+            new_cap = self.max_seq
+        if new_cap < end:
+            raise ValueError(f"sequence length {end} exceeds cache capacity {self.max_seq}")
+        shape = (self.batch, self.n_kv_heads, new_cap, self.head_dim)
+        for plane in range(self.n_planes):
+            self.keys[plane] = _grow(self.keys[plane], shape, self.dtype, self.offset)
+            self.values[plane] = _grow(self.values[plane], shape, self.dtype, self.offset)
+            if self.keys_q is not None:
+                qshape = shape
+                sshape = (self.batch, self.n_kv_heads, new_cap, 1)
+                self.keys_q[plane] = _grow(self.keys_q[plane], qshape, mx.int8, self.offset)
+                self.values_q[plane] = _grow(self.values_q[plane], qshape, mx.int8, self.offset)
+                self.k_scale[plane] = _grow(self.k_scale[plane], sshape, mx.float32, self.offset, fill=1)
+                self.v_scale[plane] = _grow(self.v_scale[plane], sshape, mx.float32, self.offset, fill=1)
+        self.capacity = new_cap
 
     def _write(self, plane: int, k: mx.array, v: mx.array, offset: int) -> None:
         end = offset + k.shape[2]
+        self._ensure(end)
         if self.policy == "kv_int8":
             kq, ks = _quantize_kv(k)
             vq, vs = _quantize_kv(v)
-            self.keys_q[plane, :, :, offset:end, :] = kq
-            self.values_q[plane, :, :, offset:end, :] = vq
-            self.k_scale[plane, :, :, offset:end, :] = ks
-            self.v_scale[plane, :, :, offset:end, :] = vs
-            self.keys[plane, :, :, offset:end, :] = k
-            self.values[plane, :, :, offset:end, :] = v
-        else:
-            self.keys[plane, :, :, offset:end, :] = k.astype(self.dtype)
-            self.values[plane, :, :, offset:end, :] = v.astype(self.dtype)
+            self.keys_q[plane][..., offset:end, :] = kq
+            self.values_q[plane][..., offset:end, :] = vq
+            self.k_scale[plane][..., offset:end, :] = ks
+            self.v_scale[plane][..., offset:end, :] = vs
+        self.keys[plane][..., offset:end, :] = k.astype(self.dtype)
+        self.values[plane][..., offset:end, :] = v.astype(self.dtype)
 
     def _read(self, plane: int, end: int) -> tuple[mx.array, mx.array]:
-        if end <= 0:
-            empty = self.keys[plane, :, :, :0, :]
+        if end <= 0 or self.keys[plane] is None:
+            empty = mx.zeros((self.batch, self.n_kv_heads, 0, self.head_dim), dtype=self.dtype)
             return empty, empty
         if self.policy == "kv_int8":
-            k = self.keys_q[plane, :, :, :end, :].astype(mx.float32) * self.k_scale[plane, :, :, :end, :]
-            v = self.values_q[plane, :, :, :end, :].astype(mx.float32) * self.v_scale[plane, :, :, :end, :]
+            k = self.keys_q[plane][:, :, :end, :].astype(mx.float32) * self.k_scale[plane][:, :, :end, :]
+            v = self.values_q[plane][:, :, :end, :].astype(mx.float32) * self.v_scale[plane][:, :, :end, :]
             return k.astype(self.dtype), v.astype(self.dtype)
-        return self.keys[plane, :, :, :end, :], self.values[plane, :, :, :end, :]
+        return self.keys[plane][:, :, :end, :], self.values[plane][:, :, :end, :]
+
+    def _eval_storage(self) -> None:
+        arrays = []
+        for plane in range(self.n_planes):
+            if self.keys[plane] is not None:
+                arrays.extend([self.keys[plane], self.values[plane]])
+            if self.keys_q is not None and self.keys_q[plane] is not None:
+                arrays.extend(
+                    [self.keys_q[plane], self.values_q[plane], self.k_scale[plane], self.v_scale[plane]]
+                )
+        if arrays:
+            mx.eval(arrays)
+
+
+def _grow(buf: mx.array | None, shape: tuple[int, ...], dtype: mx.Dtype, live: int, fill: float = 0) -> mx.array:
+    fresh = mx.zeros(shape, dtype=dtype) if fill == 0 else mx.ones(shape, dtype=dtype) * fill
+    if buf is None or live <= 0:
+        return fresh
+    fresh[..., :live, :] = buf[..., :live, :]
+    return fresh
 
 
 def _quantize_kv(x: mx.array) -> tuple[mx.array, mx.array]:

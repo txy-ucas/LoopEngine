@@ -55,6 +55,35 @@ def test_cached_prefill_matches_full_forward(tiny_dir):
     assert diff < 1e-4
 
 
+def test_compiled_decode_matches_eager(tiny_dir):
+    model = load_model(tiny_dir)
+    prompt = [3, 1, 4, 1, 5]
+    ids = mx.array([prompt], dtype=mx.int32)
+
+    eager = model.make_cache(16, "full", 3, 4)
+    model.forward(ids, eager, loops=3)
+    eager.begin_decode()
+
+    compiled_cache = model.make_cache(16, "full", 3, 4)
+    model.forward(ids, compiled_cache, loops=3)
+    compiled_cache.begin_decode()
+    step_fn = model.compile_ouro_decode(compiled_cache, 3)
+    offset = mx.array(compiled_cache.offset, dtype=mx.int32)
+
+    token = mx.array([[9]], dtype=mx.int32)
+    for _ in range(3):
+        eager_logits, _ = model.forward(token, eager, loops=3)
+        logits, compiled_cache.keys, compiled_cache.values = step_fn(
+            token, offset, compiled_cache.keys, compiled_cache.values
+        )
+        offset = offset + 1
+        compiled_cache.advance(1)
+        mx.eval(eager_logits, logits)
+        diff = float(mx.max(mx.abs(eager_logits - logits)).item())
+        assert diff < 1e-3
+        token = mx.argmax(logits[0, -1]).reshape(1, 1).astype(mx.int32)
+
+
 def test_decode_matches_full_forward(tiny_dir):
     model = load_model(tiny_dir)
     prompt = [3, 1, 4, 1, 5]
