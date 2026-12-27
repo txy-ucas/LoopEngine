@@ -10,6 +10,7 @@ import mlx.core as mx
 
 from loopengine.config import GenerateConfig
 from loopengine.model import LoopModel, load_model
+from loopengine.radix import RadixPrefixCache
 from loopengine.tokenizer import load_tokenizer
 
 
@@ -26,6 +27,7 @@ class GenerateResult:
     cache_bytes: int
     mean_loops: float
     halt_count: int
+    reused_tokens: int = 0
     extras: dict = field(default_factory=dict)
 
     @property
@@ -40,6 +42,7 @@ class Engine:
         self.model = model
         self.tokenizer = tokenizer
         self.model_dir = model_dir
+        self.prefix_cache = RadixPrefixCache()
 
     @classmethod
     def from_dir(cls, model_dir: str | Path, tokenizer_kind: str | None = None) -> "Engine":
@@ -61,10 +64,25 @@ class Engine:
         max_seq = len(ids) + config.max_tokens + 1
         cache = self.model.make_cache(max_seq, config.cache_policy, loops, config.ring_slots)
 
+        reused = 0
+        prefill_ids = ids
+        if config.reuse_prefix and len(ids) > 1:
+            hit = self.prefix_cache.match(ids)
+            # The last prompt token still has to run, otherwise there are no logits.
+            if hit is not None and hit.length >= len(ids):
+                hit = self.prefix_cache.match(ids[:-1])
+            if hit is not None and 0 < hit.length < len(ids):
+                cache.import_prefix(hit.keys, hit.values)
+                prefill_ids = ids[hit.length :]
+                reused = hit.length
+
         t0 = time.perf_counter()
-        logits, loops_ran, halts = self._prefill(ids, cache, loops, config)
+        logits, loops_ran, halts = self._prefill(prefill_ids, cache, loops, config)
         mx.eval(logits)
         prefill_s = time.perf_counter() - t0
+        if config.reuse_prefix:
+            keys, values = cache.export_span(0, len(ids))
+            self.prefix_cache.insert(ids, keys, values)
         cache.begin_decode()
 
         generated: list[int] = []
@@ -97,6 +115,7 @@ class Engine:
             cache_bytes=cache.memory_bytes(),
             mean_loops=decode_loops / steps,
             halt_count=halts,
+            reused_tokens=reused,
         )
 
     def _prefill(self, ids: list[int], cache, loops: int, config: GenerateConfig):

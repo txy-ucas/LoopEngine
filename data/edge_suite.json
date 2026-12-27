@@ -1,0 +1,44 @@
+{
+  "name": "edge-on-device-v1",
+  "description": "Single-user on-device simulation: short prompts, grade-school math, a shared system prefix, and one longer prefill. Batch size is 1. Greedy decoding.",
+  "scenarios": [
+    {
+      "id": "short_chat",
+      "max_tokens": 24,
+      "chat": true,
+      "prompts": [
+        "Reply with one sentence: what is a looped transformer?",
+        "Name the capital of Japan.",
+        "Rewrite in plain English: KV cache stores attention keys and values.",
+        "Answer yes or no: does decode usually wait on memory bandwidth?"
+      ]
+    },
+    {
+      "id": "gsm8k",
+      "max_tokens": 64,
+      "chat": true,
+      "source": "data/gsm8k_edge.json",
+      "prompts": []
+    },
+    {
+      "id": "shared_prefix",
+      "max_tokens": 16,
+      "chat": false,
+      "prefix": "You are a local assistant running on a Mac. Keep answers short. ",
+      "prompts": [
+        "What is 2+2?",
+        "What is 3+5?",
+        "What is 9-4?",
+        "What is 6*7?"
+      ]
+    },
+    {
+      "id": "long_prefill",
+      "max_tokens": 16,
+      "chat": false,
+      "prompts": [
+        "Summarize the following note in one sentence. A looped transformer stores one stack of layers and applies that stack several times to each token. The weights stay small, but every loop writes its own key and value cache. On a Mac, decode is limited by unified-memory bandwidth, so reading those caches again for a long prompt costs more than the arithmetic. A prefix cache can skip the shared beginning of a later request when the same system text is reused. The rest of the prompt still has to run, and the generated tokens still attend to the reused keys and values. This note is repeated so the prefill is longer than a short chat turn. A looped transformer stores one stack of layers and applies that stack several times to each token. The weights stay small, but every loop writes its own key and value cache. On a Mac, decode is limited by unified-memory bandwidth, so reading those caches again for a long prompt costs more than the arithmetic."
+      ]
+    }
+  ]
+}

@@ -183,6 +183,30 @@ class LoopKVCache:
     def advance(self, seq: int) -> None:
         self.offset += seq
 
+    def export_span(self, start: int, end: int) -> tuple[list[mx.array], list[mx.array]]:
+        """Copy KV for token span [start, end) from every resident plane."""
+        if self.compacted:
+            raise RuntimeError("export prefix KV before decode_last compaction")
+        keys, values = [], []
+        for plane in range(self.n_planes):
+            k, v = self._read(plane, end)
+            keys.append(mx.contiguous(k[:, :, start:end, :]))
+            values.append(mx.contiguous(v[:, :, start:end, :]))
+        mx.eval(keys, values)
+        return keys, values
+
+    def import_prefix(self, keys: list[mx.array], values: list[mx.array]) -> None:
+        """Install a reused prefix at position 0 and set the cache offset."""
+        if self.offset != 0:
+            raise RuntimeError("prefix import requires an empty cache")
+        if len(keys) != self.n_planes or len(values) != self.n_planes:
+            raise ValueError("prefix plane count does not match this cache")
+        length = keys[0].shape[2]
+        for plane, (k, v) in enumerate(zip(keys, values)):
+            self._write(plane, k, v, 0)
+        self.offset = length
+        mx.eval(self.keys, self.values)
+
     def _write(self, plane: int, k: mx.array, v: mx.array, offset: int) -> None:
         end = offset + k.shape[2]
         if self.policy == "kv_int8":

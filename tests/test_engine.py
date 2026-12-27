@@ -79,6 +79,26 @@ def test_decode_last_uses_less_cache_memory(tiny_dir):
     assert len(compact.text) > 0
 
 
+def test_radix_prefix_reuse_matches_cold_prefill(tiny_dir):
+    engine = Engine(load_model(tiny_dir), ByteTokenizer(), tiny_dir)
+    shared = "the looped transformer reuses weights. "
+    first = engine.generate(
+        shared + "alpha",
+        GenerateConfig(max_tokens=4, loops=2, cache_policy="full", reuse_prefix=True, seed=0),
+    )
+    second = engine.generate(
+        shared + "beta",
+        GenerateConfig(max_tokens=4, loops=2, cache_policy="full", reuse_prefix=True, seed=0),
+    )
+    cold = Engine(load_model(tiny_dir), ByteTokenizer(), tiny_dir).generate(
+        shared + "beta",
+        GenerateConfig(max_tokens=4, loops=2, cache_policy="full", reuse_prefix=False, seed=0),
+    )
+    assert first.reused_tokens == 0
+    assert second.reused_tokens == len(shared)
+    assert second.token_ids == cold.token_ids
+
+
 def test_generate_config_rejects_unknown_policy():
     with pytest.raises(ValueError):
         GenerateConfig(cache_policy="nope").validate()

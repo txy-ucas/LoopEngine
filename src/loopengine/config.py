@@ -22,6 +22,7 @@ class GenerateConfig:
     seed: int = 0
     prefill_chunk: int = 256
     stop_on_eos: bool = True
+    reuse_prefix: bool = False
 
     def validate(self) -> None:
         if self.cache_policy not in CACHE_POLICIES:

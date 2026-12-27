@@ -47,6 +47,7 @@ def main(argv: list[str] | None = None) -> None:
     p_gen.add_argument("--max-tokens", type=int, default=64)
     p_gen.add_argument("--temperature", type=float, default=0.0)
     p_gen.add_argument("--seed", type=int, default=0)
+    p_gen.add_argument("--reuse-prefix", action="store_true")
 
     p_bench = sub.add_parser("bench", help="compare cache policies and loop depth")
     _add_runtime_flags(p_bench)
@@ -81,6 +82,7 @@ def main(argv: list[str] | None = None) -> None:
             halt_threshold=args.halt_threshold,
             temperature=args.temperature,
             seed=args.seed,
+            reuse_prefix=args.reuse_prefix,
         )
         result = engine.generate(args.prompt, cfg, chat=args.chat)
         print(result.text)

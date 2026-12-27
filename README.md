@@ -23,6 +23,8 @@ Loop transformer（Ouro、Huginn 这类）用较少参数换更深的计算。�
 
 另外支持 Ouro 的 exit gate、Huginn 的 latent 变化提前退出，以及 prefill 分块，避免长提示一次占满内存。
 
+重复请求可以用 radix tree 复用已经算过的前缀 KV。树的每条边保存该 token 段在各个 loop 平面上的 K/V。后一条请求只 prefill 没有命中的后缀。端侧基线见 `docs/edge_baseline.md`。
+
 ## 支持的结构
 
 - **Ouro 风格**：整栈循环，sandwich RMSNorm，RoPE，SwiGLU，可选 early-exit gate。可加载 `ByteDance/Ouro-1.4B` 和 `mlx-community/Ouro-1.4B-4bit`。
@@ -47,6 +49,7 @@ loopengine doctor
 ```bash
 loopengine train-tiny --steps 800
 loopengine generate --model tiny --prompt "Loop transformers reuse" --loops 4 --cache full
+loopengine generate --model ouro-1.4b-4bit --prompt "What is 3+5?" --reuse-prefix
 ```
 
 拉取并运行 Ouro 4-bit：

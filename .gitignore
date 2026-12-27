@@ -8,6 +8,8 @@ dist/
 build/
 .cache/
 models/hf/
+models/gguf/
+results/
 models/**/*.safetensors
 !models/tiny-loop/
 !models/tiny-loop/**
