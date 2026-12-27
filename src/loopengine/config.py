@@ -28,6 +28,10 @@ class GenerateConfig:
     second_draft: bool = False
     spec_k: int = 4
     device_spec: bool = False
+    draft_prefix: str = "aligned"
+    spec_prob: float = 0.0
+    spec_margin: float = 0.0
+    spec_dynamic: bool = False
 
     def validate(self) -> None:
         if self.cache_policy not in CACHE_POLICIES:
@@ -44,3 +48,7 @@ class GenerateConfig:
             raise ValueError("draft_depth must be >= 1")
         if self.spec_k < 1:
             raise ValueError("spec_k must be >= 1")
+        if self.draft_prefix not in ("aligned", "mature_v", "deep_kv"):
+            raise ValueError(f"unknown draft prefix {self.draft_prefix!r}")
+        if self.spec_prob < 0 or self.spec_margin < 0:
+            raise ValueError("speculation gates must be >= 0")

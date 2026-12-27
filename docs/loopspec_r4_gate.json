@@ -1,0 +1,437 @@
+{
+  "baseline": [
+    {
+      "scenario": "short_chat",
+      "index": 0,
+      "tok_s": 71.67571709197514,
+      "match": true,
+      "acceptance": null,
+      "steps": null,
+      "tokens_per_step": null,
+      "gated": null,
+      "tokens": 23
+    },
+    {
+      "scenario": "short_chat",
+      "index": 1,
+      "tok_s": 70.69036651767864,
+      "match": true,
+      "acceptance": null,
+      "steps": null,
+      "tokens_per_step": null,
+      "gated": null,
+      "tokens": 9
+    },
+    {
+      "scenario": "short_chat",
+      "index": 2,
+      "tok_s": 71.66977839466598,
+      "match": true,
+      "acceptance": null,
+      "steps": null,
+      "tokens_per_step": null,
+      "gated": null,
+      "tokens": 11
+    },
+    {
+      "scenario": "short_chat",
+      "index": 3,
+      "tok_s": 71.07454450714485,
+      "match": true,
+      "acceptance": null,
+      "steps": null,
+      "tokens_per_step": null,
+      "gated": null,
+      "tokens": 11
+    },
+    {
+      "scenario": "gsm8k",
+      "index": 0,
+      "tok_s": 71.5815087988325,
+      "match": true,
+      "acceptance": null,
+      "steps": null,
+      "tokens_per_step": null,
+      "gated": null,
+      "tokens": 25
+    },
+    {
+      "scenario": "gsm8k",
+      "index": 1,
+      "tok_s": 68.81771766670605,
+      "match": true,
+      "acceptance": null,
+      "steps": null,
+      "tokens_per_step": null,
+      "gated": null,
+      "tokens": 5
+    },
+    {
+      "scenario": "gsm8k",
+      "index": 2,
+      "tok_s": 72.5878984357312,
+      "match": true,
+      "acceptance": null,
+      "steps": null,
+      "tokens_per_step": null,
+      "gated": null,
+      "tokens": 64
+    },
+    {
+      "scenario": "gsm8k",
+      "index": 3,
+      "tok_s": 67.68888159335681,
+      "match": true,
+      "acceptance": null,
+      "steps": null,
+      "tokens_per_step": null,
+      "gated": null,
+      "tokens": 5
+    },
+    {
+      "scenario": "shared_prefix",
+      "index": 0,
+      "tok_s": 64.78143617947357,
+      "match": true,
+      "acceptance": null,
+      "steps": null,
+      "tokens_per_step": null,
+      "gated": null,
+      "tokens": 2
+    },
+    {
+      "scenario": "shared_prefix",
+      "index": 1,
+      "tok_s": 64.62644428937817,
+      "match": true,
+      "acceptance": null,
+      "steps": null,
+      "tokens_per_step": null,
+      "gated": null,
+      "tokens": 2
+    },
+    {
+      "scenario": "shared_prefix",
+      "index": 2,
+      "tok_s": 61.50636846148462,
+      "match": true,
+      "acceptance": null,
+      "steps": null,
+      "tokens_per_step": null,
+      "gated": null,
+      "tokens": 2
+    },
+    {
+      "scenario": "shared_prefix",
+      "index": 3,
+      "tok_s": 59.29498382818387,
+      "match": true,
+      "acceptance": null,
+      "steps": null,
+      "tokens_per_step": null,
+      "gated": null,
+      "tokens": 2
+    },
+    {
+      "scenario": "long_prefill",
+      "index": 0,
+      "tok_s": 74.12894150245904,
+      "match": true,
+      "acceptance": null,
+      "steps": null,
+      "tokens_per_step": null,
+      "gated": null,
+      "tokens": 16
+    }
+  ],
+  "host": [
+    {
+      "scenario": "short_chat",
+      "index": 0,
+      "tok_s": 81.25159246498518,
+      "match": true,
+      "acceptance": 0.6818181818181818,
+      "steps": 46,
+      "tokens_per_step": 0.4782608695652174,
+      "gated": 0,
+      "tokens": 23
+    },
+    {
+      "scenario": "short_chat",
+      "index": 1,
+      "tok_s": 97.56701365888826,
+      "match": true,
+      "acceptance": 0.875,
+      "steps": 14,
+      "tokens_per_step": 0.5714285714285714,
+      "gated": 0,
+      "tokens": 9
+    },
+    {
+      "scenario": "short_chat",
+      "index": 2,
+      "tok_s": 73.29462985990386,
+      "match": true,
+      "acceptance": 0.6,
+      "steps": 25,
+      "tokens_per_step": 0.4,
+      "gated": 0,
+      "tokens": 11
+    },
+    {
+      "scenario": "short_chat",
+      "index": 3,
+      "tok_s": 80.10372237772515,
+      "match": true,
+      "acceptance": 0.7,
+      "steps": 22,
+      "tokens_per_step": 0.45454545454545453,
+      "gated": 0,
+      "tokens": 11
+    },
+    {
+      "scenario": "gsm8k",
+      "index": 0,
+      "tok_s": 70.0229197340084,
+      "match": true,
+      "acceptance": 0.75,
+      "steps": 45,
+      "tokens_per_step": 0.5333333333333333,
+      "gated": 0,
+      "tokens": 25
+    },
+    {
+      "scenario": "gsm8k",
+      "index": 1,
+      "tok_s": 106.66828006048831,
+      "match": true,
+      "acceptance": 1.0,
+      "steps": 7,
+      "tokens_per_step": 0.5714285714285714,
+      "gated": 0,
+      "tokens": 5
+    },
+    {
+      "scenario": "gsm8k",
+      "index": 2,
+      "tok_s": 113.6352202222838,
+      "match": true,
+      "acceptance": 0.9365079365079365,
+      "steps": 78,
+      "tokens_per_step": 0.8076923076923077,
+      "gated": 0,
+      "tokens": 64
+    },
+    {
+      "scenario": "gsm8k",
+      "index": 3,
+      "tok_s": 78.92363940547298,
+      "match": true,
+      "acceptance": 0.75,
+      "steps": 10,
+      "tokens_per_step": 0.4,
+      "gated": 0,
+      "tokens": 5
+    },
+    {
+      "scenario": "shared_prefix",
+      "index": 0,
+      "tok_s": 83.95116141302829,
+      "match": true,
+      "acceptance": 0.0,
+      "steps": 4,
+      "tokens_per_step": 0.25,
+      "gated": 0,
+      "tokens": 2
+    },
+    {
+      "scenario": "shared_prefix",
+      "index": 1,
+      "tok_s": 83.33304514016694,
+      "match": true,
+      "acceptance": 0.0,
+      "steps": 4,
+      "tokens_per_step": 0.25,
+      "gated": 0,
+      "tokens": 2
+    },
+    {
+      "scenario": "shared_prefix",
+      "index": 2,
+      "tok_s": 85.92249309729297,
+      "match": true,
+      "acceptance": 0.0,
+      "steps": 4,
+      "tokens_per_step": 0.25,
+      "gated": 0,
+      "tokens": 2
+    },
+    {
+      "scenario": "shared_prefix",
+      "index": 3,
+      "tok_s": 84.2897871096257,
+      "match": true,
+      "acceptance": 0.0,
+      "steps": 4,
+      "tokens_per_step": 0.25,
+      "gated": 0,
+      "tokens": 2
+    },
+    {
+      "scenario": "long_prefill",
+      "index": 0,
+      "tok_s": 105.2758845023538,
+      "match": true,
+      "acceptance": 1.0,
+      "steps": 18,
+      "tokens_per_step": 0.8333333333333334,
+      "gated": 0,
+      "tokens": 16
+    }
+  ],
+  "gate_m02": [
+    {
+      "scenario": "short_chat",
+      "index": 0,
+      "tok_s": 83.54212568838932,
+      "match": true,
+      "acceptance": 0.5454545454545454,
+      "steps": 55,
+      "tokens_per_step": 0.4,
+      "gated": 11,
+      "tokens": 23
+    },
+    {
+      "scenario": "short_chat",
+      "index": 1,
+      "tok_s": 108.64300361680803,
+      "match": true,
+      "acceptance": 0.875,
+      "steps": 14,
+      "tokens_per_step": 0.5714285714285714,
+      "gated": 2,
+      "tokens": 9
+    },
+    {
+      "scenario": "short_chat",
+      "index": 2,
+      "tok_s": 89.21881827688232,
+      "match": true,
+      "acceptance": 0.6,
+      "steps": 25,
+      "tokens_per_step": 0.4,
+      "gated": 5,
+      "tokens": 11
+    },
+    {
+      "scenario": "short_chat",
+      "index": 3,
+      "tok_s": 96.47081264638054,
+      "match": true,
+      "acceptance": 0.7,
+      "steps": 22,
+      "tokens_per_step": 0.45454545454545453,
+      "gated": 4,
+      "tokens": 11
+    },
+    {
+      "scenario": "gsm8k",
+      "index": 0,
+      "tok_s": 84.8380901360235,
+      "match": true,
+      "acceptance": 0.6666666666666666,
+      "steps": 51,
+      "tokens_per_step": 0.47058823529411764,
+      "gated": 8,
+      "tokens": 25
+    },
+    {
+      "scenario": "gsm8k",
+      "index": 1,
+      "tok_s": 79.82295269023663,
+      "match": true,
+      "acceptance": 0.5,
+      "steps": 13,
+      "tokens_per_step": 0.3076923076923077,
+      "gated": 3,
+      "tokens": 5
+    },
+    {
+      "scenario": "gsm8k",
+      "index": 2,
+      "tok_s": 111.63728574195015,
+      "match": true,
+      "acceptance": 0.8888888888888888,
+      "steps": 87,
+      "tokens_per_step": 0.7241379310344828,
+      "gated": 6,
+      "tokens": 64
+    },
+    {
+      "scenario": "gsm8k",
+      "index": 3,
+      "tok_s": 86.20763972129448,
+      "match": true,
+      "acceptance": 0.75,
+      "steps": 10,
+      "tokens_per_step": 0.4,
+      "gated": 2,
+      "tokens": 5
+    },
+    {
+      "scenario": "shared_prefix",
+      "index": 0,
+      "tok_s": 124.36070823283086,
+      "match": true,
+      "acceptance": 0.0,
+      "steps": 4,
+      "tokens_per_step": 0.25,
+      "gated": 1,
+      "tokens": 2
+    },
+    {
+      "scenario": "shared_prefix",
+      "index": 1,
+      "tok_s": 123.09428505727642,
+      "match": true,
+      "acceptance": 0.0,
+      "steps": 4,
+      "tokens_per_step": 0.25,
+      "gated": 1,
+      "tokens": 2
+    },
+    {
+      "scenario": "shared_prefix",
+      "index": 2,
+      "tok_s": 123.91605975550208,
+      "match": true,
+      "acceptance": 0.0,
+      "steps": 4,
+      "tokens_per_step": 0.25,
+      "gated": 1,
+      "tokens": 2
+    },
+    {
+      "scenario": "shared_prefix",
+      "index": 3,
+      "tok_s": 125.03060905860983,
+      "match": true,
+      "acceptance": 0.0,
+      "steps": 4,
+      "tokens_per_step": 0.25,
+      "gated": 1,
+      "tokens": 2
+    },
+    {
+      "scenario": "long_prefill",
+      "index": 0,
+      "tok_s": 107.43052779979841,
+      "match": true,
+      "acceptance": 1.0,
+      "steps": 18,
+      "tokens_per_step": 0.8333333333333334,
+      "gated": 0,
+      "tokens": 16
+    }
+  ]
+}

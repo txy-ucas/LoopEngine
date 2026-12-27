@@ -245,6 +245,79 @@ class LoopModel:
 
         return mx.compile(step)
 
+    def compile_ouro_draft_loop(self, batch: int, capacity: int, prefix_mode: str):
+        """Compile the shallow draft loop.
+
+        The draft still writes its own loop plane. Only the verified prefix is
+        read from the mature plane, so later verification keeps its own KV.
+        """
+        if prefix_mode not in ("mature_v", "deep_kv"):
+            raise ValueError(f"unknown draft prefix mode {prefix_mode!r}")
+        model = self
+
+        def step(hidden, offsets, committed, keys, values, mature_keys, mature_values):
+            return model._draft_loop(
+                hidden, offsets, committed, keys, values, mature_keys, mature_values,
+                batch, capacity, prefix_mode,
+            )
+
+        return mx.compile(step)
+
+    def _draft_loop(
+        self, hidden, offsets, committed, keys, values, mature_keys, mature_values,
+        batch, capacity, prefix_mode,
+    ):
+        cfg = self.config
+        eps = float(cfg.get("rms_norm_eps", 1e-6))
+        theta = float(cfg.get("rope_theta", 10000.0))
+        from loopengine.ops import rope
+
+        h = hidden
+        keys = list(keys)
+        values = list(values)
+        n_layers = len(self.layers)
+        visible = mx.arange(capacity)[None, :] <= offsets[:, None]
+        mask = visible[:, None, None, :]
+        verified = (mx.arange(capacity) < committed)[None, None, :, None]
+        for layer_i, layer in enumerate(self.layers):
+            residual = h
+            x = rms_norm(h, layer.n1, eps)
+            q = layer.q_proj(x).reshape(batch, 1, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
+            k = layer.k_proj(x).reshape(batch, 1, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+            v = layer.v_proj(x).reshape(batch, 1, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+            q = rope(q, self.head_dim, theta, offsets, False)
+            k = rope(k, self.head_dim, theta, offsets, False)
+            layer_keys = []
+            layer_values = []
+            for b in range(batch):
+                slot = b * n_layers + layer_i
+                start = offsets[b : b + 1]
+                keys[slot] = mx.slice_update(keys[slot], k[b : b + 1].astype(keys[slot].dtype), start_indices=start, axes=(2,))
+                values[slot] = mx.slice_update(values[slot], v[b : b + 1].astype(values[slot].dtype), start_indices=start, axes=(2,))
+                if prefix_mode == "deep_kv":
+                    key_b = mx.where(verified, mature_keys[slot], keys[slot])
+                else:
+                    key_b = keys[slot]
+                value_b = mx.where(verified, mature_values[slot], values[slot])
+                layer_keys.append(key_b)
+                layer_values.append(value_b)
+            key = mx.concatenate(layer_keys, axis=0)
+            value = mx.concatenate(layer_values, axis=0)
+            out = mx.fast.scaled_dot_product_attention(
+                q, key, value, scale=self.head_dim**-0.5, mask=mask
+            )
+            out = out.transpose(0, 2, 1, 3).reshape(batch, 1, self.n_heads * self.head_dim)
+            x = layer.o_proj(out)
+            x = rms_norm(x, layer.n2, eps)
+            h = residual + x
+            residual = h
+            x = rms_norm(h, layer.n3, eps)
+            x = swiglu(x, layer.gate_proj, layer.up_proj, layer.down_proj)
+            x = rms_norm(x, layer.n4, eps)
+            h = residual + x
+        h = rms_norm(h, self.final_norm, eps)
+        return h, keys, values
+
     def _branch_loop(self, hidden, offsets, keys, values, batch, capacity):
         cfg = self.config
         eps = float(cfg.get("rms_norm_eps", 1e-6))

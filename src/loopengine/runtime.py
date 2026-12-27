@@ -122,6 +122,10 @@ class Engine:
                     config.stop_on_eos,
                     draft_depth=config.draft_depth,
                     second_draft=config.second_draft,
+                    draft_prefix=config.draft_prefix,
+                    spec_prob=config.spec_prob,
+                    spec_margin=config.spec_margin,
+                    spec_dynamic=config.spec_dynamic,
                 )
             decode_s = time.perf_counter() - t1
             steps = max(1, spec.recurrent_steps)
@@ -148,6 +152,7 @@ class Engine:
                     "recurrent_steps": spec.recurrent_steps,
                     "tokens_per_step": (max(0, len(generated) - 1) / steps),
                     "max_branches": spec.max_branches,
+                    "gated": spec.gated,
                 },
             )
 

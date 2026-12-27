@@ -148,6 +148,30 @@ def test_japan_device_speculate_matches_greedy():
     assert runs[0][4] == 314
 
 
+def test_gated_speculation_matches_greedy():
+    model_dir = Path(__file__).resolve().parents[1] / "models" / "hf" / "ouro-1.4b-4bit"
+    if not (model_dir / "config.json").exists():
+        pytest.skip("Ouro weights are not present")
+    engine = Engine.from_dir(model_dir)
+    for prompt in (
+        "Name the capital of Japan.",
+        "Rewrite in plain English: KV cache stores attention keys and values.",
+    ):
+        base = engine.generate(prompt, GenerateConfig(max_tokens=24, loops=4, seed=0), chat=True)
+        gated = engine.generate(
+            prompt,
+            GenerateConfig(max_tokens=24, loops=4, seed=0, speculate=True, spec_prob=0.3),
+            chat=True,
+        )
+        deep = engine.generate(
+            prompt,
+            GenerateConfig(max_tokens=24, loops=4, seed=0, speculate=True, draft_prefix="deep_kv"),
+            chat=True,
+        )
+        assert gated.token_ids == base.token_ids
+        assert deep.token_ids == base.token_ids
+
+
 def test_decode_matches_full_forward(tiny_dir):
     model = load_model(tiny_dir)
     prompt = [3, 1, 4, 1, 5]
