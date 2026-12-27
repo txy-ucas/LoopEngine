@@ -1,0 +1,452 @@
+"""Ouro-style full-stack loops and Huginn-style prelude/core/coda loops."""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import mlx.core as mx
+
+from loopengine.cache import LoopKVCache, plan_planes
+from loopengine.halt import gate_should_exit, latent_should_exit
+from loopengine.ops import Embedding, Linear, attention, rms_norm, swiglu
+from loopengine.weights import load_weight_map, take_embedding, take_linear, take_norm
+
+
+@dataclass
+class StepStats:
+    loops_ran: int = 0
+    halted: bool = False
+
+
+@dataclass
+class OuroLayer:
+    q_proj: Linear
+    k_proj: Linear
+    v_proj: Linear
+    o_proj: Linear
+    gate_proj: Linear
+    up_proj: Linear
+    down_proj: Linear
+    n1: mx.array
+    n2: mx.array
+    n3: mx.array
+    n4: mx.array
+
+
+@dataclass
+class HuginnLayer:
+    wqkv: Linear
+    proj: Linear
+    fc: Linear
+    mlp_proj: Linear
+    n1: mx.array
+    n2: mx.array
+    n3: mx.array
+    n4: mx.array
+    q_bias: mx.array | None = None
+    k_bias: mx.array | None = None
+
+
+@dataclass
+class LoopModel:
+    family: str
+    config: dict
+    embed: Embedding
+    lm_head: Linear
+    layers: list = field(default_factory=list)
+    prelude: list = field(default_factory=list)
+    core: list = field(default_factory=list)
+    coda: list = field(default_factory=list)
+    adapter: Linear | None = None
+    final_norm: mx.array | None = None
+    exit_gate: Linear | None = None
+    dtype: mx.Dtype = mx.float32
+
+    @property
+    def hidden(self) -> int:
+        return int(self.config["hidden_size"])
+
+    @property
+    def n_heads(self) -> int:
+        return int(self.config["num_attention_heads"])
+
+    @property
+    def n_kv_heads(self) -> int:
+        return int(self.config["num_key_value_heads"])
+
+    @property
+    def head_dim(self) -> int:
+        return int(self.config.get("head_dim") or self.hidden // self.n_heads)
+
+    @property
+    def default_loops(self) -> int:
+        if self.family == "huginn":
+            return int(self.config.get("mean_recurrence", 32))
+        return int(self.config.get("total_ut_steps", 4))
+
+    @property
+    def n_layers(self) -> int:
+        if self.family == "huginn":
+            return int(self.config["n_layers_in_recurrent_block"])
+        return int(self.config["num_hidden_layers"])
+
+    def make_cache(self, max_seq: int, policy: str, loops: int, ring_slots: int, batch: int = 1) -> LoopKVCache:
+        if self.family == "huginn":
+            prelude = int(self.config["n_layers_in_prelude"])
+            core = int(self.config["n_layers_in_recurrent_block"])
+            coda = int(self.config["n_layers_in_coda"])
+            planes = plan_planes("huginn", policy, core, loops, prelude, core, coda, ring_slots)
+            return LoopKVCache(
+                planes, batch, self.n_kv_heads, max_seq, self.head_dim, self.dtype,
+                policy=policy, n_layers=core, n_loops=loops, family="huginn",
+                prelude=prelude, core_layers=core, coda=coda, ring_slots=ring_slots,
+            )
+        layers = int(self.config["num_hidden_layers"])
+        planes = plan_planes("ouro", policy, layers, loops, ring_slots=ring_slots)
+        return LoopKVCache(
+            planes, batch, self.n_kv_heads, max_seq, self.head_dim, self.dtype,
+            policy=policy, n_layers=layers, n_loops=loops, family="ouro", ring_slots=ring_slots,
+        )
+
+    def logits_no_cache(self, ids: mx.array, loops: int) -> mx.array:
+        """Full-sequence causal forward used by training and parity checks."""
+        cache = self.make_cache(max_seq=int(ids.shape[1]), policy="full", loops=loops, ring_slots=loops)
+        logits, _ = self.forward(ids, cache, loops=loops, halt="off")
+        return logits
+
+    def forward(
+        self,
+        ids: mx.array,
+        cache: LoopKVCache,
+        loops: int,
+        halt: str = "off",
+        halt_threshold: float = 1.0,
+    ) -> tuple[mx.array, StepStats]:
+        if self.family == "huginn":
+            return self._forward_huginn(ids, cache, loops, halt, halt_threshold)
+        return self._forward_ouro(ids, cache, loops, halt, halt_threshold)
+
+    def _forward_ouro(self, ids, cache, loops, halt, halt_threshold):
+        cfg = self.config
+        eps = float(cfg.get("rms_norm_eps", 1e-6))
+        theta = float(cfg.get("rope_theta", 10000.0))
+        h = self.embed(ids).astype(self.dtype)
+        offset = cache.offset
+        seq = ids.shape[1]
+        stats = StepStats()
+        gate_logits: list[mx.array] = []
+        n_layers = len(self.layers)
+        last_loop = loops - 1
+        for step in range(loops):
+            commit = True
+            if cache.policy == "decode_last" and cache.phase == "decode" and step != last_loop:
+                commit = False
+            for layer_i, layer in enumerate(self.layers):
+                logical = step * n_layers + layer_i
+                h = _ouro_block(
+                    h, layer, cache, logical, offset, theta, eps,
+                    self.n_heads, self.n_kv_heads, self.head_dim, commit,
+                )
+            h = rms_norm(h, self.final_norm, eps)
+            stats.loops_ran = step + 1
+            if self.exit_gate is not None:
+                gate_logits.append(self.exit_gate(h))
+            if halt == "gate" and self.exit_gate is not None and step < last_loop:
+                mx.eval(h, gate_logits[-1])
+                if gate_should_exit(gate_logits, halt_threshold):
+                    stats.halted = True
+                    self._fill_skipped(cache, step, last_loop, n_layers, offset, seq, family="ouro")
+                    break
+            elif halt == "fixed" and step + 1 >= int(halt_threshold):
+                stats.halted = step < last_loop
+                if stats.halted:
+                    self._fill_skipped(cache, step, last_loop, n_layers, offset, seq, family="ouro")
+                break
+        cache.advance(seq)
+        logits = self.lm_head(h)
+        return logits, stats
+
+    def _forward_huginn(self, ids, cache, loops, halt, halt_threshold):
+        cfg = self.config
+        eps = float(cfg.get("norm_eps", 1e-6))
+        theta = float(cfg.get("rope_base", 50000.0))
+        scale = math.sqrt(self.hidden)
+        embeds = self.embed(ids).astype(self.dtype) * scale
+        offset = cache.offset
+        seq = ids.shape[1]
+        prelude_n = len(self.prelude)
+        core_n = len(self.core)
+        for i, layer in enumerate(self.prelude):
+            embeds = _huginn_block(
+                embeds, layer, cache, i, offset, theta, eps,
+                self.n_heads, self.n_kv_heads, self.head_dim, True,
+            )
+        state = _init_state(embeds, float(cfg.get("init_std", math.sqrt(2 / (5 * self.hidden)))), scale)
+        stats = StepStats()
+        last_loop = loops - 1
+        prev = state
+        coda_base = prelude_n + loops * core_n
+        for step in range(loops):
+            state = rms_norm(state, self.core[-1].n4, eps)
+            state = self.adapter(_concat_last(state, embeds))
+            commit = True
+            if cache.policy == "decode_last" and cache.phase == "decode" and step != last_loop:
+                commit = False
+            for j, layer in enumerate(self.core):
+                logical = prelude_n + step * core_n + j
+                state = _huginn_block(
+                    state, layer, cache, logical, offset, theta, eps,
+                    self.n_heads, self.n_kv_heads, self.head_dim, commit,
+                )
+            stats.loops_ran = step + 1
+            if halt == "latent" and step < last_loop:
+                mx.eval(state, prev)
+                if latent_should_exit(state, prev, halt_threshold):
+                    stats.halted = True
+                    self._fill_skipped_huginn(cache, step, last_loop, prelude_n, core_n, offset, seq)
+                    break
+            prev = state
+        h = rms_norm(state, self.final_norm, eps)
+        for i, layer in enumerate(self.coda):
+            logical = coda_base + i
+            # After decode_last compact, coda planes move. Cache remaps via stored loop count.
+            h = _huginn_block(
+                h, layer, cache, logical, offset, theta, eps,
+                self.n_heads, self.n_kv_heads, self.head_dim, True,
+            )
+        h = rms_norm(h, self.final_norm, eps)
+        cache.advance(seq)
+        logits = self.lm_head(h)
+        return logits, stats
+
+    def _fill_skipped(self, cache, exited, last_loop, n_layers, offset, seq, family):
+        if cache.policy == "decode_last" and cache.phase == "decode":
+            return
+        for step in range(exited + 1, last_loop + 1):
+            for layer_i in range(n_layers):
+                cache.copy_plane(exited * n_layers + layer_i, step * n_layers + layer_i, offset, seq)
+
+    def _fill_skipped_huginn(self, cache, exited, last_loop, prelude_n, core_n, offset, seq):
+        if cache.policy in ("decode_last", "ring") and cache.phase == "decode":
+            return
+        for step in range(exited + 1, last_loop + 1):
+            for j in range(core_n):
+                cache.copy_plane(
+                    prelude_n + exited * core_n + j,
+                    prelude_n + step * core_n + j,
+                    offset,
+                    seq,
+                )
+
+
+def _concat_last(a: mx.array, b: mx.array) -> mx.array:
+    return mx.concatenate([a, b], axis=-1)
+
+
+def _init_state(embeds: mx.array, std: float, scale: float) -> mx.array:
+    noise = mx.random.truncated_normal(-3.0, 3.0, embeds.shape) * std
+    return (noise * scale).astype(embeds.dtype)
+
+
+def _ouro_block(h, layer, cache, logical, offset, theta, eps, n_heads, n_kv, head_dim, commit):
+    residual = h
+    x = rms_norm(h, layer.n1, eps)
+    x = attention(
+        x, layer.q_proj, layer.k_proj, layer.v_proj, layer.o_proj,
+        n_heads, n_kv, head_dim, theta, offset, cache, logical, commit, False,
+    )
+    x = rms_norm(x, layer.n2, eps)
+    h = residual + x
+    residual = h
+    x = rms_norm(h, layer.n3, eps)
+    x = swiglu(x, layer.gate_proj, layer.up_proj, layer.down_proj)
+    x = rms_norm(x, layer.n4, eps)
+    return residual + x
+
+
+def _huginn_block(h, layer, cache, logical, offset, theta, eps, n_heads, n_kv, head_dim, commit):
+    x = rms_norm(h, layer.n1, eps)
+    x = _huginn_attention(x, layer, cache, logical, offset, theta, n_heads, n_kv, head_dim, commit)
+    h = rms_norm(x + h, layer.n2, eps)
+    mlp_in = rms_norm(h, layer.n3, eps)
+    gate, up = mx.split(layer.fc(mlp_in), 2, axis=-1)
+    mlp_out = layer.mlp_proj(gate * mx.sigmoid(gate) * up)
+    return rms_norm(mlp_out + h, layer.n4, eps)
+
+
+def _huginn_attention(x, layer, cache, logical, offset, theta, n_heads, n_kv, head_dim, commit):
+    batch, seq, hidden = x.shape
+    qkv = layer.wqkv(x)
+    q_dim = n_heads * head_dim
+    kv_dim = n_kv * head_dim
+    q = qkv[..., :q_dim]
+    k = qkv[..., q_dim : q_dim + kv_dim]
+    v = qkv[..., q_dim + kv_dim :]
+    # Reuse the shared attention path by projecting through identities already applied.
+    # Build temporary linears is wasteful; run the fused projection here.
+    q = q.reshape(batch, seq, n_heads, head_dim)
+    k = k.reshape(batch, seq, n_kv, head_dim)
+    v = v.reshape(batch, seq, n_kv, head_dim)
+    if layer.q_bias is not None:
+        q = q + layer.q_bias.astype(q.dtype)
+        k = k + layer.k_bias.astype(k.dtype)
+    q = q.transpose(0, 2, 1, 3)
+    k = k.transpose(0, 2, 1, 3)
+    v = v.transpose(0, 2, 1, 3)
+    from loopengine.ops import causal_keep_mask, rope
+
+    q = rope(q, head_dim, theta, offset, True)
+    k = rope(k, head_dim, theta, offset, True)
+    k, v = cache.attend(logical, k, v, offset, commit=commit)
+    kv_len = k.shape[2]
+    if seq == 1:
+        mask = None
+    elif offset == 0 and seq == kv_len:
+        mask = "causal"
+    else:
+        mask = causal_keep_mask(seq, kv_len)
+    out = mx.fast.scaled_dot_product_attention(q, k, v, scale=head_dim**-0.5, mask=mask)
+    out = out.transpose(0, 2, 1, 3).reshape(batch, seq, hidden)
+    return layer.proj(out)
+
+
+def load_model(model_dir: Path) -> LoopModel:
+    model_dir = Path(model_dir)
+    config = json.loads((model_dir / "config.json").read_text())
+    family = _family(config)
+    weights = load_weight_map(model_dir)
+    if family == "huginn":
+        model = _load_huginn(config, weights)
+    else:
+        model = _load_ouro(config, weights)
+    mx.eval(_collect_arrays(model))
+    return model
+
+
+def _family(config: dict) -> str:
+    kind = str(config.get("model_type", ""))
+    if kind in ("huginn_raven", "huginn") or "n_layers_in_recurrent_block" in config:
+        return "huginn"
+    return "ouro"
+
+
+def _load_ouro(config: dict, weights: dict) -> LoopModel:
+    n_layers = int(config["num_hidden_layers"])
+    layers = []
+    for i in range(n_layers):
+        p = f"model.layers.{i}"
+        layers.append(
+            OuroLayer(
+                q_proj=take_linear(weights, f"{p}.self_attn.q_proj", config),
+                k_proj=take_linear(weights, f"{p}.self_attn.k_proj", config),
+                v_proj=take_linear(weights, f"{p}.self_attn.v_proj", config),
+                o_proj=take_linear(weights, f"{p}.self_attn.o_proj", config),
+                gate_proj=take_linear(weights, f"{p}.mlp.gate_proj", config),
+                up_proj=take_linear(weights, f"{p}.mlp.up_proj", config),
+                down_proj=take_linear(weights, f"{p}.mlp.down_proj", config),
+                n1=take_norm(weights, f"{p}.input_layernorm"),
+                n2=take_norm(weights, f"{p}.input_layernorm_2"),
+                n3=take_norm(weights, f"{p}.post_attention_layernorm"),
+                n4=take_norm(weights, f"{p}.post_attention_layernorm_2"),
+            )
+        )
+    embed = take_embedding(weights, "model.embed_tokens", config)
+    if config.get("tie_word_embeddings"):
+        head = embed.as_linear()
+    else:
+        head = take_linear(weights, "lm_head", config)
+    gate = None
+    if "model.early_exit_gate.weight" in weights:
+        gate = take_linear(weights, "model.early_exit_gate", config, bias=True)
+    dtype = _infer_dtype(embed)
+    config = dict(config)
+    config.setdefault("hidden_size", config.get("n_embd"))
+    return LoopModel(
+        family="ouro",
+        config=config,
+        embed=embed,
+        lm_head=head,
+        layers=layers,
+        final_norm=take_norm(weights, "model.norm"),
+        exit_gate=gate,
+        dtype=dtype,
+    )
+
+
+def _load_huginn(config: dict, weights: dict) -> LoopModel:
+    hidden = int(config["n_embd"])
+    heads = int(config["n_heads"])
+    config = dict(config)
+    config["hidden_size"] = hidden
+    config["num_attention_heads"] = heads
+    config["num_key_value_heads"] = int(config.get("num_key_value_heads", heads))
+    config["head_dim"] = hidden // heads
+    config["init_std"] = math.sqrt(2 / (5 * hidden))
+
+    def layer(prefix: str) -> HuginnLayer:
+        q_bias = k_bias = None
+        if f"{prefix}.attn.qk_bias" in weights:
+            bias = weights[f"{prefix}.attn.qk_bias"]
+            q_bias = bias[0]
+            k_bias = bias[1]
+        return HuginnLayer(
+            wqkv=take_linear(weights, f"{prefix}.attn.Wqkv", config),
+            proj=take_linear(weights, f"{prefix}.attn.proj", config),
+            fc=take_linear(weights, f"{prefix}.mlp.fc", config),
+            mlp_proj=take_linear(weights, f"{prefix}.mlp.proj", config),
+            n1=take_norm(weights, f"{prefix}.norm_1"),
+            n2=take_norm(weights, f"{prefix}.norm_2"),
+            n3=take_norm(weights, f"{prefix}.norm_3"),
+            n4=take_norm(weights, f"{prefix}.norm_4"),
+            q_bias=q_bias,
+            k_bias=k_bias,
+        )
+
+    prelude = [layer(f"transformer.prelude.{i}") for i in range(int(config["n_layers_in_prelude"]))]
+    core = [layer(f"transformer.core_block.{i}") for i in range(int(config["n_layers_in_recurrent_block"]))]
+    coda = [layer(f"transformer.coda.{i}") for i in range(int(config["n_layers_in_coda"]))]
+    embed = take_embedding(weights, "transformer.wte", config)
+    if config.get("tie_embeddings", True) and "lm_head.weight" not in weights:
+        head = embed.as_linear()
+    else:
+        head = take_linear(weights, "lm_head", config)
+    return LoopModel(
+        family="huginn",
+        config=config,
+        embed=embed,
+        lm_head=head,
+        prelude=prelude,
+        core=core,
+        coda=coda,
+        adapter=take_linear(weights, "transformer.adapter", config),
+        final_norm=take_norm(weights, "transformer.ln_f"),
+        dtype=_infer_dtype(embed),
+    )
+
+
+def _infer_dtype(embed: Embedding) -> mx.Dtype:
+    if embed.scales is not None:
+        return embed.scales.dtype
+    if embed.weight.dtype in (mx.float16, mx.bfloat16, mx.float32):
+        return embed.weight.dtype
+    return mx.float32
+
+
+def _collect_arrays(model: LoopModel) -> list:
+    arrays = []
+
+    def walk(obj):
+        if isinstance(obj, mx.array):
+            arrays.append(obj)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                walk(item)
+        elif hasattr(obj, "__dict__"):
+            for value in vars(obj).values():
+                walk(value)
+
+    walk(model)
+    return arrays

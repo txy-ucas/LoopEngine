@@ -1,0 +1,16 @@
+{
+  "model_type": "ouro",
+  "tokenizer": "byte",
+  "vocab_size": 256,
+  "hidden_size": 256,
+  "intermediate_size": 768,
+  "num_hidden_layers": 4,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 4,
+  "head_dim": 64,
+  "rms_norm_eps": 1e-06,
+  "rope_theta": 10000.0,
+  "total_ut_steps": 4,
+  "tie_word_embeddings": false,
+  "torch_dtype": "float32"
+}

@@ -1,0 +1,30 @@
+Loop transformers reuse the same weights on every pass.
+A looped block reads its own hidden state and writes a deeper state.
+The first loop sketches the next byte. Later loops revise that sketch.
+Apple silicon keeps weights and the KV cache in one unified memory pool.
+Decode is limited by memory bandwidth, so each extra loop cache is expensive.
+Prefill keeps every loop plane. Decode can keep the last loop plane.
+Shared weights stay resident while the runtime iterates the same block.
+Adaptive exit stops when the hidden state stops changing.
+Ring slots reuse a fixed number of core planes across recurrent steps.
+The capital of France is Paris. The capital of Japan is Tokyo.
+Two plus two equals four. Three plus five equals eight.
+Copy this line exactly: loop cache stays small on decode.
+Copy this line exactly: loop cache stays small on decode.
+Reverse me: loop. Answer: pool.
+Question: what does a looped transformer reuse? Answer: weights.
+Question: what grows with every loop? Answer: compute and KV cache.
+Metal runs the matrix multiplies. The runtime decides how many loops to spend.
+A short prompt can exit early. A hard prompt keeps looping.
+Prelude writes the embedding. Core loops refine it. Coda reads the result.
+Ouro loops the full stack. Huginn loops only the recurrent core.
+Last-loop KV reuse cuts decode memory without storing every recurrent plane.
+Int8 KV stores a scale per token and reads fewer bytes from unified memory.
+The engine compiles nothing it does not need and evaluates each generated token.
+Local inference stays on this Mac. The server binds to localhost.
+Repeat after me: depth comes from passes, not from extra parameters.
+Repeat after me: depth comes from passes, not from extra parameters.
+If the state is stable, halt. If the state still moves, run another loop.
+Weights are read again on every loop, and they stay hot in cache.
+Tokens arrive one at a time. Each new token attends through the loop cache.
+This corpus teaches the tiny model the shape of looped inference.
