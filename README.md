@@ -94,3 +94,8 @@ data/             tiny 模型语料
 models/tiny-loop  训练后的内置权重
 models/hf/        pull 下来的检查点（不入库）
 ```
+
+## Research & Notes
+
+- `docs/research/`：各轮论文调研报告（`round1_papers.md`、`round2_papers.md`、`round4_papers.md`、`round5_papers.md`）。
+- `docs/agent_notes/`：云端工程智能体留下的未提交工程笔记（decode 差距、超过 mlx-lm、GPU IO 与 KV、prefill 差距）。
