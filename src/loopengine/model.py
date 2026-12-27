@@ -165,6 +165,75 @@ class LoopModel:
         logits = self.lm_head(h)
         return logits, keys, values
 
+    def compile_ouro_side_loop(self, batch: int, capacity: int, slots: int):
+        """Compile one loop for side branches that read main KV plus scratch slots."""
+        if self.family != "ouro":
+            raise ValueError("side-branch loop is implemented for Ouro")
+        model = self
+
+        def step(hidden, offsets, diverge, slot_ids, slot_mask, keys, values, scratch_k, scratch_v):
+            return model._side_loop(
+                hidden, offsets, diverge, slot_ids, slot_mask,
+                keys, values, scratch_k, scratch_v, batch, capacity, slots,
+            )
+
+        return mx.compile(step)
+
+    def _side_loop(
+        self, hidden, offsets, diverge, slot_ids, slot_mask,
+        keys, values, scratch_k, scratch_v, batch, capacity, slots,
+    ):
+        cfg = self.config
+        eps = float(cfg.get("rms_norm_eps", 1e-6))
+        theta = float(cfg.get("rope_theta", 10000.0))
+        from loopengine.ops import rope
+
+        h = hidden
+        keys = list(keys)
+        values = list(values)
+        scratch_k = list(scratch_k)
+        scratch_v = list(scratch_v)
+        n_layers = len(self.layers)
+        main_visible = mx.arange(capacity)[None, :] < diverge[:, None]
+        mask = mx.concatenate([main_visible, slot_mask], axis=1)[:, None, None, :]
+        for layer_i, layer in enumerate(self.layers):
+            residual = h
+            x = rms_norm(h, layer.n1, eps)
+            q = layer.q_proj(x).reshape(batch, 1, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
+            k = layer.k_proj(x).reshape(batch, 1, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+            v = layer.v_proj(x).reshape(batch, 1, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+            q = rope(q, self.head_dim, theta, offsets, False)
+            k = rope(k, self.head_dim, theta, offsets, False)
+            layer_keys = []
+            layer_values = []
+            for b in range(batch):
+                slot = b * n_layers + layer_i
+                start = slot_ids[b : b + 1]
+                scratch_k[slot] = mx.slice_update(
+                    scratch_k[slot], k[b : b + 1].astype(scratch_k[slot].dtype), start_indices=start, axes=(2,)
+                )
+                scratch_v[slot] = mx.slice_update(
+                    scratch_v[slot], v[b : b + 1].astype(scratch_v[slot].dtype), start_indices=start, axes=(2,)
+                )
+                layer_keys.append(mx.concatenate([keys[slot], scratch_k[slot]], axis=2))
+                layer_values.append(mx.concatenate([values[slot], scratch_v[slot]], axis=2))
+            key = mx.concatenate(layer_keys, axis=0)
+            value = mx.concatenate(layer_values, axis=0)
+            out = mx.fast.scaled_dot_product_attention(
+                q, key, value, scale=self.head_dim**-0.5, mask=mask
+            )
+            out = out.transpose(0, 2, 1, 3).reshape(batch, 1, self.n_heads * self.head_dim)
+            x = layer.o_proj(out)
+            x = rms_norm(x, layer.n2, eps)
+            h = residual + x
+            residual = h
+            x = rms_norm(h, layer.n3, eps)
+            x = swiglu(x, layer.gate_proj, layer.up_proj, layer.down_proj)
+            x = rms_norm(x, layer.n4, eps)
+            h = residual + x
+        h = rms_norm(h, self.final_norm, eps)
+        return h, scratch_k, scratch_v
+
     def compile_ouro_branch_loop(self, batch: int, capacity: int):
         """Compile one shared-weight loop for a fixed number of speculative branches."""
         if self.family != "ouro":

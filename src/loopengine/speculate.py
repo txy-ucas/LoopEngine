@@ -56,6 +56,8 @@ class _Branch:
     values: list[mx.array | None] = field(default_factory=list)
     ready: list[bool] = field(default_factory=list)
     side: bool = False
+    slot: int = -1
+    diverge: int = -1
 
 
 def speculate_decode(
@@ -84,6 +86,7 @@ def speculate_decode(
     second_depth = draft_depth + 1 if second_draft and draft_depth + 1 < loops else None
 
     cache.allocate_fixed()
+    scratch = _Scratch(model, cache, slots=8)
     stats = SpecStats()
     generated = [first_token]
     if max_tokens <= 1 or (stop_on_eos and eos_id is not None and first_token == eos_id):
@@ -92,9 +95,10 @@ def speculate_decode(
     branches: dict[int, _Branch] = {}
     next_id = 0
 
-    def spawn(token: int, position: int, parent: int | None, side: bool = False) -> _Branch:
+    def spawn(token: int, position: int, parent: int | None, side: bool = False, diverge: int = -1) -> _Branch:
         nonlocal next_id
         hidden = model.embed(mx.array([[token]], dtype=mx.int32)).astype(model.dtype)
+        slot = scratch.acquire() if side else -1
         branch = _Branch(
             bid=next_id,
             parent=parent,
@@ -106,6 +110,8 @@ def speculate_decode(
             values=[None] * cache.n_planes,
             ready=[False] * cache.n_planes,
             side=side,
+            slot=slot,
+            diverge=diverge if side else position,
         )
         branches[next_id] = branch
         next_id += 1
@@ -127,16 +133,21 @@ def speculate_decode(
             frontier = root.bid
             active = [root]
         stats.max_branches = max(stats.max_branches, len(active))
-        _advance(model, cache, branches, active, loops)
+        _advance(model, cache, scratch, branches, active, loops)
         stats.recurrent_steps += 1
 
         for branch in active:
             if branch.depth == draft_depth and branch.child1 is None and len(generated) < max_tokens:
                 if sum(1 for b in live() if b.depth < loops) >= max_branches:
                     continue
+                if branch.side and not scratch.free:
+                    continue
                 draft = _greedy(model, branch.hidden)
                 stats.drafted += 1
-                child = spawn(draft, branch.position + 1, branch.bid, side=branch.side)
+                child = spawn(
+                    draft, branch.position + 1, branch.bid,
+                    side=branch.side, diverge=branch.diverge if branch.side else branch.position + 1,
+                )
                 branch.draft1 = draft
                 branch.child1 = child.bid
             if (
@@ -146,9 +157,9 @@ def speculate_decode(
                 and branch.child2 is None
             ):
                 proposal = _greedy(model, branch.hidden)
-                if proposal != branch.draft1 and sum(1 for b in live() if b.depth < loops) < max_branches:
+                if proposal != branch.draft1 and scratch.free and sum(1 for b in live() if b.depth < loops) < max_branches:
                     stats.drafted += 1
-                    child = spawn(proposal, branch.position + 1, branch.bid, side=True)
+                    child = spawn(proposal, branch.position + 1, branch.bid, side=True, diverge=branch.position + 1)
                     branch.draft2 = proposal
                     branch.child2 = child.bid
 
@@ -164,17 +175,17 @@ def speculate_decode(
             if branch.draft1 is not None and branch.draft1 == target:
                 stats.accepted_first += 1
                 accepted = branch.child1
-                _drop_subtree(branches, branch.child2)
+                _drop_subtree(branches, scratch, branch.child2)
             elif branch.draft2 is not None and branch.draft2 == target:
                 stats.accepted_second += 1
                 accepted = branch.child2
-                _drop_subtree(branches, branch.child1)
+                _drop_subtree(branches, scratch, branch.child1)
             else:
                 stats.rejected += 1
-                _drop_subtree(branches, branch.child1)
-                _drop_subtree(branches, branch.child2)
+                _drop_subtree(branches, scratch, branch.child1)
+                _drop_subtree(branches, scratch, branch.child2)
 
-            _commit_branch(cache, branch)
+            _commit_branch(cache, scratch, branches, branch)
             branch.alive = False
             generated.append(target)
             if len(generated) >= max_tokens or (stop_on_eos and eos_id is not None and target == eos_id):
@@ -189,59 +200,101 @@ def speculate_decode(
     return generated, stats
 
 
-_COMPILED: dict[tuple[int, int, int], object] = {}
+_COMPILED: dict[tuple, object] = {}
 
 
-def _advance(model: LoopModel, cache: LoopKVCache, branches: dict[int, _Branch], active: list[_Branch], loops: int) -> None:
+class _Scratch:
+    def __init__(self, model: LoopModel, cache: LoopKVCache, slots: int) -> None:
+        self.slots = slots
+        self.free = list(range(slots))
+        shape = (1, model.n_kv_heads, slots, model.head_dim)
+        self.keys = [mx.zeros(shape, dtype=cache.dtype) for _ in range(cache.n_planes)]
+        self.values = [mx.zeros(shape, dtype=cache.dtype) for _ in range(cache.n_planes)]
+
+    def acquire(self) -> int:
+        if not self.free:
+            raise RuntimeError("scratch slots exhausted")
+        return self.free.pop()
+
+    def release(self, slot: int) -> None:
+        if slot >= 0 and slot not in self.free:
+            self.free.append(slot)
+
+
+def _advance(model, cache, scratch, branches, active, loops) -> None:
     primary = [b for b in active if not b.side]
     side = [b for b in active if b.side]
     if primary:
-        _advance_group(model, cache, branches, primary, side=False)
-    if side:
-        _advance_group(model, cache, branches, side, side=True)
+        _advance_primary(model, cache, primary)
+    for branch in side:
+        _advance_side(model, cache, scratch, branches, [branch])
 
 
-def _advance_group(model, cache, branches, active, side: bool) -> None:
+def _advance_primary(model, cache, active) -> None:
     n_layers = model.n_layers
     batch = len(active)
-    if side:
-        for branch in active:
-            for layer_i in range(n_layers):
-                _ensure_side_plane(model, cache, branches, branch, branch.depth * n_layers + layer_i)
     hidden = mx.concatenate([b.hidden for b in active], axis=0)
     offsets = mx.array([b.position for b in active], dtype=mx.int32)
-    keys = []
-    values = []
-    planes = []
+    keys, values = [], []
     for branch in active:
         for layer_i in range(n_layers):
             plane = branch.depth * n_layers + layer_i
-            planes.append(plane)
-            if side:
-                keys.append(branch.keys[plane])
-                values.append(branch.values[plane])
-            else:
-                keys.append(cache.keys[plane])
-                values.append(cache.values[plane])
-    compiled = _compiled_step(model, batch, cache.capacity)
-    hidden, keys, values = compiled(hidden, offsets, keys, values)
+            keys.append(cache.keys[plane])
+            values.append(cache.values[plane])
+    hidden, keys, values = _compiled_primary(model, batch, cache.capacity)(hidden, offsets, keys, values)
     for i, branch in enumerate(active):
         branch.hidden = hidden[i : i + 1]
         for layer_i in range(n_layers):
             plane = branch.depth * n_layers + layer_i
             slot = i * n_layers + layer_i
-            if side:
-                branch.keys[plane] = keys[slot]
-                branch.values[plane] = values[slot]
-            else:
-                cache.keys[plane] = keys[slot]
-                cache.values[plane] = values[slot]
+            cache.keys[plane] = keys[slot]
+            cache.values[plane] = values[slot]
             branch.ready[plane] = True
         branch.depth += 1
 
 
-def _compiled_step(model: LoopModel, batch: int, capacity: int):
-    key = (id(model), batch, capacity)
+def _advance_side(model, cache, scratch, branches, active) -> None:
+    n_layers = model.n_layers
+    batch = len(active)
+    hidden = mx.concatenate([b.hidden for b in active], axis=0)
+    offsets = mx.array([b.position for b in active], dtype=mx.int32)
+    diverge = mx.array([b.diverge for b in active], dtype=mx.int32)
+    slot_ids = mx.array([b.slot for b in active], dtype=mx.int32)
+    slot_mask = mx.array([_visible_slots(branches, b, scratch.slots) for b in active])
+    keys, values, scratch_k, scratch_v = [], [], [], []
+    for branch in active:
+        for layer_i in range(n_layers):
+            plane = branch.depth * n_layers + layer_i
+            keys.append(cache.keys[plane])
+            values.append(cache.values[plane])
+            scratch_k.append(scratch.keys[plane])
+            scratch_v.append(scratch.values[plane])
+    hidden, scratch_k, scratch_v = _compiled_side(model, batch, cache.capacity, scratch.slots)(
+        hidden, offsets, diverge, slot_ids, slot_mask, keys, values, scratch_k, scratch_v
+    )
+    for i, branch in enumerate(active):
+        branch.hidden = hidden[i : i + 1]
+        for layer_i in range(n_layers):
+            plane = branch.depth * n_layers + layer_i
+            slot = i * n_layers + layer_i
+            scratch.keys[plane] = scratch_k[slot]
+            scratch.values[plane] = scratch_v[slot]
+            branch.ready[plane] = True
+        branch.depth += 1
+
+
+def _visible_slots(branches, branch, slots: int) -> list[bool]:
+    visible = [False] * slots
+    current = branch
+    while current is not None and current.side:
+        if current.slot >= 0:
+            visible[current.slot] = True
+        current = branches.get(current.parent) if current.parent is not None else None
+    return visible
+
+
+def _compiled_primary(model, batch, capacity):
+    key = ("p", id(model), batch, capacity)
     fn = _COMPILED.get(key)
     if fn is None:
         fn = model.compile_ouro_branch_loop(batch, capacity)
@@ -249,42 +302,43 @@ def _compiled_step(model: LoopModel, batch: int, capacity: int):
     return fn
 
 
-def _ensure_side_plane(model: LoopModel, cache: LoopKVCache, branches: dict[int, _Branch], branch: _Branch, plane: int) -> None:
-    if branch.ready[plane]:
-        return
-    key = mx.array(cache.keys[plane])
-    value = mx.array(cache.values[plane])
-    parent = branch.parent
-    while parent is not None:
-        ancestor = branches[parent]
-        if ancestor.side and ancestor.position >= cache.offset:
-            if not ancestor.ready[plane]:
-                raise RuntimeError("side branch is missing a parent loop plane")
-            pos = ancestor.position
-            key[:, :, pos : pos + 1, :] = ancestor.keys[plane][:, :, pos : pos + 1, :]
-            value[:, :, pos : pos + 1, :] = ancestor.values[plane][:, :, pos : pos + 1, :]
-        parent = ancestor.parent
-    branch.keys[plane] = key
-    branch.values[plane] = value
-    branch.ready[plane] = True
+def _compiled_side(model, batch, capacity, slots):
+    key = ("s", id(model), batch, capacity, slots)
+    fn = _COMPILED.get(key)
+    if fn is None:
+        fn = model.compile_ouro_side_loop(batch, capacity, slots)
+        _COMPILED[key] = fn
+    return fn
 
 
-def _commit_branch(cache: LoopKVCache, branch: _Branch) -> None:
+def _commit_branch(cache, scratch, branches, branch) -> None:
     if branch.position != cache.offset:
         raise RuntimeError("committed branch is not at the cache frontier")
-    if branch.side:
-        for plane in range(cache.n_planes):
-            if not branch.ready[plane]:
-                raise RuntimeError("committed branch is missing loop KV")
-            pos = branch.position
-            cache.keys[plane][:, :, pos : pos + 1, :] = branch.keys[plane][:, :, pos : pos + 1, :]
-            cache.values[plane][:, :, pos : pos + 1, :] = branch.values[plane][:, :, pos : pos + 1, :]
-    elif not all(branch.ready):
+    if not all(branch.ready):
         raise RuntimeError("committed branch is missing loop KV")
+    if branch.side:
+        _promote(cache, scratch, branches, branch)
     cache.advance(1)
 
 
-def _drop_subtree(branches: dict[int, _Branch], root: int | None) -> None:
+def _promote(cache, scratch, branches, branch) -> None:
+    if not branch.side:
+        return
+    pos = branch.position
+    for plane in range(cache.n_planes):
+        if not branch.ready[plane]:
+            continue
+        cache.keys[plane][:, :, pos : pos + 1, :] = scratch.keys[plane][:, :, branch.slot : branch.slot + 1, :]
+        cache.values[plane][:, :, pos : pos + 1, :] = scratch.values[plane][:, :, branch.slot : branch.slot + 1, :]
+    scratch.release(branch.slot)
+    branch.slot = -1
+    branch.side = False
+    for child_id in (branch.child1, branch.child2):
+        if child_id is not None and branches[child_id].alive:
+            _promote(cache, scratch, branches, branches[child_id])
+
+
+def _drop_subtree(branches, scratch, root) -> None:
     if root is None or root not in branches or not branches[root].alive:
         return
     stack = [root]
@@ -294,6 +348,9 @@ def _drop_subtree(branches: dict[int, _Branch], root: int | None) -> None:
         if not branch.alive:
             continue
         branch.alive = False
+        if branch.side:
+            scratch.release(branch.slot)
+            branch.slot = -1
         if branch.child1 is not None:
             stack.append(branch.child1)
         if branch.child2 is not None:

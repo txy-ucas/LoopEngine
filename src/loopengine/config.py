@@ -26,6 +26,7 @@ class GenerateConfig:
     speculate: bool = False
     draft_depth: int = 1
     second_draft: bool = False
+    spec_k: int = 4
 
     def validate(self) -> None:
         if self.cache_policy not in CACHE_POLICIES:
@@ -40,3 +41,5 @@ class GenerateConfig:
             raise ValueError("prefill_chunk must be >= 1")
         if self.draft_depth < 1:
             raise ValueError("draft_depth must be >= 1")
+        if self.spec_k < 1:
+            raise ValueError("spec_k must be >= 1")
