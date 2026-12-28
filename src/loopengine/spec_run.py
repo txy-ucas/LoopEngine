@@ -12,11 +12,13 @@ _COMPILED = {}
 
 
 def device_decode(model, cache, first_token, max_tokens, loops, eos_id, stop_on_eos, draft_depth, chunk_k):
+    if max_tokens <= 0:
+        return [], SpecStats()
+    if max_tokens == 1 or (stop_on_eos and first_token == eos_id):
+        return [first_token], SpecStats()
     cache.allocate_fixed()
     eos = eos_id if stop_on_eos else None
     state = init_state(model, cache, first_token, max_tokens, eos)
-    if max_tokens <= 1 or int(state["finished"].item()) == 1:
-        return [first_token], SpecStats()
 
     arrays, meta = flatten_state(state)
     compiled = _compiled_step(model, meta, loops, draft_depth, max_tokens, eos, cache.capacity)
@@ -54,6 +56,8 @@ def device_decode(model, cache, first_token, max_tokens, loops, eos_id, stop_on_
     )
     if not tokens:
         tokens = [first_token]
+    cache.keys, cache.values = state["keys"], state["values"]
+    cache.advance(stats.verified)
     return tokens[:max_tokens], stats
 
 

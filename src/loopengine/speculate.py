@@ -36,7 +36,7 @@ class SpecStats:
 
     @property
     def tokens_per_step(self) -> float:
-        return 0.0
+        return self.verified / self.recurrent_steps if self.recurrent_steps else 0.0
 
 
 @dataclass
@@ -90,17 +90,17 @@ def speculate_decode(
         raise ValueError("draft depth must be between 1 and loops-1")
     second_depth = draft_depth + 1 if second_draft and draft_depth + 1 < loops else None
 
-    cache.allocate_fixed()
-    for batch in (1, 2, 3, 4):
-        _compiled_primary(model, batch, cache.capacity)
-    scratch = _Scratch(model, cache, slots=8)
     stats = SpecStats()
+    if max_tokens <= 0:
+        return [], stats
+    if max_tokens == 1 or (stop_on_eos and first_token == eos_id):
+        return [first_token], stats
+    cache.allocate_fixed()
+    scratch = _Scratch(model, cache, slots=8)
     recent: list[int] = []
     speculate_on = True
     probe_after = 0
     generated = [first_token]
-    if max_tokens <= 1 or (stop_on_eos and eos_id is not None and first_token == eos_id):
-        return generated, stats
 
     branches: dict[int, _Branch] = {}
     next_id = 0

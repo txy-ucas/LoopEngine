@@ -7,19 +7,13 @@ import mlx.core as mx
 
 def gate_should_exit(gate_logits: list[mx.array], threshold: float) -> bool:
     """Ouro cumulative exit probability on the last position of the batch."""
-    remaining = 1.0
-    cdf = 0.0
-    last = len(gate_logits) - 1
-    for i, logit in enumerate(gate_logits):
-        lam = float(mx.sigmoid(logit.reshape(-1)[-1]).item())
-        if i < last:
-            cdf += lam * remaining
-            remaining *= 1.0 - lam
-        else:
-            cdf += remaining
-        if cdf >= threshold:
-            return True
-    return False
+    if not gate_logits or threshold >= 1.0:
+        return False
+    # The unused mass belongs to the *final model loop*, not the last loop
+    # observed so far. Assigning it here made every request exit at depth 1.
+    logits = mx.stack([x.reshape(-1)[-1] for x in gate_logits]).astype(mx.float32)
+    remaining = mx.prod(mx.sigmoid(-logits))
+    return float((1.0 - remaining).item()) >= threshold
 
 
 def latent_should_exit(current: mx.array, previous: mx.array, threshold: float) -> bool:

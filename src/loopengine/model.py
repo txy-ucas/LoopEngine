@@ -436,6 +436,18 @@ class LoopModel:
         halt: str = "off",
         halt_threshold: float = 1.0,
     ) -> tuple[mx.array, StepStats]:
+        h, stats = self.forward_hidden(ids, cache, loops, halt, halt_threshold)
+        return self.lm_head(h), stats
+
+    def forward_hidden(
+        self,
+        ids: mx.array,
+        cache: LoopKVCache,
+        loops: int,
+        halt: str = "off",
+        halt_threshold: float = 1.0,
+    ) -> tuple[mx.array, StepStats]:
+        """Advance KV without projecting a vocabulary distribution at every position."""
         if self.family == "huginn":
             return self._forward_huginn(ids, cache, loops, halt, halt_threshold)
         return self._forward_ouro(ids, cache, loops, halt, halt_threshold)
@@ -452,21 +464,16 @@ class LoopModel:
         n_layers = len(self.layers)
         last_loop = loops - 1
         for step in range(loops):
-            commit = True
-            if cache.policy == "decode_last" and cache.phase == "decode" and step != last_loop:
-                commit = False
             for layer_i, layer in enumerate(self.layers):
                 logical = step * n_layers + layer_i
                 h = _ouro_block(
                     h, layer, cache, logical, offset, theta, eps,
-                    self.n_heads, self.n_kv_heads, self.head_dim, commit,
+                    self.n_heads, self.n_kv_heads, self.head_dim, True,
                 )
             h = rms_norm(h, self.final_norm, eps)
             stats.loops_ran = step + 1
-            if self.exit_gate is not None:
-                gate_logits.append(self.exit_gate(h))
-            if halt == "gate" and self.exit_gate is not None and step < last_loop:
-                mx.eval(h, gate_logits[-1])
+            if halt == "gate" and self.exit_gate is not None and step < last_loop and halt_threshold < 1:
+                gate_logits.append(self.exit_gate(h[:, -1:]))
                 if gate_should_exit(gate_logits, halt_threshold):
                     stats.halted = True
                     self._fill_skipped(cache, step, last_loop, n_layers, offset, seq, family="ouro")
@@ -477,8 +484,7 @@ class LoopModel:
                     self._fill_skipped(cache, step, last_loop, n_layers, offset, seq, family="ouro")
                 break
         cache.advance(seq)
-        logits = self.lm_head(h)
-        return logits, stats
+        return h, stats
 
     def _forward_huginn(self, ids, cache, loops, halt, halt_threshold):
         cfg = self.config
@@ -503,22 +509,20 @@ class LoopModel:
         for step in range(loops):
             state = rms_norm(state, self.core[-1].n4, eps)
             state = self.adapter(_concat_last(state, embeds))
-            commit = True
-            if cache.policy == "decode_last" and cache.phase == "decode" and step != last_loop:
-                commit = False
             for j, layer in enumerate(self.core):
                 logical = prelude_n + step * core_n + j
                 state = _huginn_block(
                     state, layer, cache, logical, offset, theta, eps,
-                    self.n_heads, self.n_kv_heads, self.head_dim, commit,
+                    self.n_heads, self.n_kv_heads, self.head_dim, True,
                 )
             stats.loops_ran = step + 1
-            if halt == "latent" and step < last_loop:
-                mx.eval(state, prev)
-                if latent_should_exit(state, prev, halt_threshold):
-                    stats.halted = True
-                    self._fill_skipped_huginn(cache, step, last_loop, prelude_n, core_n, offset, seq)
-                    break
+            if step < last_loop and (
+                (halt == "fixed" and step + 1 >= halt_threshold)
+                or (halt == "latent" and latent_should_exit(state, prev, halt_threshold))
+            ):
+                stats.halted = True
+                self._fill_skipped_huginn(cache, step, last_loop, prelude_n, core_n, offset, seq)
+                break
             prev = state
         h = rms_norm(state, self.final_norm, eps)
         for i, layer in enumerate(self.coda):
@@ -530,8 +534,7 @@ class LoopModel:
             )
         h = rms_norm(h, self.final_norm, eps)
         cache.advance(seq)
-        logits = self.lm_head(h)
-        return logits, stats
+        return h, stats
 
     def _fill_skipped(self, cache, exited, last_loop, n_layers, offset, seq, family):
         if cache.policy == "decode_last" and cache.phase == "decode":
@@ -541,7 +544,7 @@ class LoopModel:
                 cache.copy_plane(exited * n_layers + layer_i, step * n_layers + layer_i, offset, seq)
 
     def _fill_skipped_huginn(self, cache, exited, last_loop, prelude_n, core_n, offset, seq):
-        if cache.policy in ("decode_last", "ring") and cache.phase == "decode":
+        if cache.policy == "decode_last" and cache.phase == "decode":
             return
         for step in range(exited + 1, last_loop + 1):
             for j in range(core_n):

@@ -88,11 +88,18 @@ class Engine:
 
         t0 = time.perf_counter()
         logits, loops_ran, halts = self._prefill(prefill_ids, cache, loops, config)
-        mx.eval(logits)
         prefill_s = time.perf_counter() - t0
         if reuse:
             self.prefix_cache.insert_cache(ids, cache)
         cache.begin_decode()
+        if config.max_tokens == 0:
+            # A zero-length request may warm the prefix tree, but must never
+            # sample a first token or initialize a speculative pipeline.
+            return GenerateResult(
+                text="", token_ids=[], prompt_tokens=len(ids), generated_tokens=0,
+                prefill_s=prefill_s, decode_s=0.0, loops=loops, cache_policy=config.cache_policy,
+                cache_bytes=cache.memory_bytes(), mean_loops=0.0, halt_count=0, reused_tokens=reused,
+            )
         use_spec = (
             config.speculate
             and config.temperature <= 0
@@ -137,7 +144,6 @@ class Engine:
                     spec_dynamic=config.spec_dynamic,
                 )
             decode_s = time.perf_counter() - t1
-            steps = max(1, spec.recurrent_steps)
             return GenerateResult(
                 text=self.tokenizer.decode(generated),
                 token_ids=generated,
@@ -159,7 +165,7 @@ class Engine:
                     "verified": spec.verified,
                     "drafted": spec.drafted,
                     "recurrent_steps": spec.recurrent_steps,
-                    "tokens_per_step": (max(0, len(generated) - 1) / steps),
+                    "tokens_per_step": spec.tokens_per_step,
                     "max_branches": spec.max_branches,
                     "gated": spec.gated,
                 },
@@ -168,7 +174,8 @@ class Engine:
         compiled = None
         offset = None
         if (
-            self.model.family == "ouro"
+            config.max_tokens > 1
+            and self.model.family == "ouro"
             and config.halt == "off"
             and config.cache_policy != "kv_int8"
         ):
@@ -193,26 +200,25 @@ class Engine:
                     )
                     offset = offset + 1
                     cache.advance(1)
-                    stats = _compiled_stats(loops)
                 else:
                     logits, stats = self.model.forward(
                         step, cache, loops, halt=config.halt, halt_threshold=config.halt_threshold
                     )
                 next_token = _sample_array(logits[0, -1], config)
                 mx.async_eval(next_token)
-            mx.eval(token)
             next_id = int(token.item())
             generated.append(next_id)
-            if stats is not None:
-                decode_loops += stats.loops_ran
-                halts += int(stats.halted)
             if config.stop_on_eos and self.tokenizer.eos_id is not None and next_id == self.tokenizer.eos_id:
+                if next_token is not None:
+                    # The lookahead after EOS is not a committed decode step.
+                    cache.offset -= 1
                 break
             if next_token is None:
                 break
+            decode_loops += loops if stats is None else stats.loops_ran
+            halts += int(stats is not None and stats.halted)
             token = next_token
         decode_s = time.perf_counter() - t1
-        steps = max(1, 1 + max(0, len(generated) - 1))
         return GenerateResult(
             text=self.tokenizer.decode(generated),
             token_ids=generated,
@@ -223,31 +229,25 @@ class Engine:
             loops=loops,
             cache_policy=config.cache_policy,
             cache_bytes=cache.memory_bytes(),
-            mean_loops=decode_loops / steps,
+            mean_loops=decode_loops / len(generated),
             halt_count=halts,
             reused_tokens=reused,
         )
 
     def _prefill(self, ids: list[int], cache, loops: int, config: GenerateConfig):
         chunk = config.prefill_chunk
-        logits = None
-        loops_ran = 0
-        halts = 0
         for start in range(0, len(ids), chunk):
             piece = mx.array([ids[start : start + chunk]], dtype=mx.int32)
-            logits, stats = self.model.forward(
+            hidden, stats = self.model.forward_hidden(
                 piece, cache, loops, halt=config.halt, halt_threshold=config.halt_threshold
             )
-            mx.eval(logits)
-            loops_ran += stats.loops_ran
-            halts += int(stats.halted)
-        return logits, loops_ran, halts
-
-
-def _compiled_stats(loops: int):
-    from loopengine.model import StepStats
-
-    return StepStats(loops_ran=loops, halted=False)
+            if start + chunk < len(ids):
+                cache._eval_storage()
+        # Earlier chunks contribute only KV. Only this position predicts
+        # a generated token and contributes to the per-output depth metric.
+        logits = self.model.lm_head(hidden[:, -1:])
+        mx.eval(logits)
+        return logits, stats.loops_ran, int(stats.halted)
 
 
 def _sample(logits: mx.array, config: GenerateConfig) -> int:

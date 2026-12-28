@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-
 
 CACHE_POLICIES = ("full", "decode_last", "ring", "kv_int8")
 HALT_MODES = ("off", "gate", "latent", "fixed")
@@ -38,17 +38,22 @@ class GenerateConfig:
             raise ValueError(f"unknown cache policy {self.cache_policy!r}")
         if self.halt not in HALT_MODES:
             raise ValueError(f"unknown halt mode {self.halt!r}")
-        if self.max_tokens < 0:
-            raise ValueError("max_tokens must be >= 0")
-        if self.ring_slots < 1:
-            raise ValueError("ring_slots must be >= 1")
-        if self.prefill_chunk < 1:
-            raise ValueError("prefill_chunk must be >= 1")
-        if self.draft_depth < 1:
-            raise ValueError("draft_depth must be >= 1")
-        if self.spec_k < 1:
-            raise ValueError("spec_k must be >= 1")
+        for name in ("max_tokens", "loops", "ring_slots", "prefill_chunk", "draft_depth", "spec_k"):
+            value = getattr(self, name)
+            if name == "loops" and value is None:
+                continue
+            minimum = 0 if name == "max_tokens" else 1
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"{name} must be an integer >= {minimum}")
+        if not math.isfinite(self.temperature) or self.temperature < 0:
+            raise ValueError("temperature must be finite and >= 0")
+        if not 0 < self.top_p <= 1:
+            raise ValueError("top_p must be in (0, 1]")
+        if not math.isfinite(self.halt_threshold) or self.halt_threshold < 0:
+            raise ValueError("halt_threshold must be finite and >= 0")
+        if self.halt == "fixed" and (self.halt_threshold < 1 or self.halt_threshold % 1):
+            raise ValueError("fixed halt_threshold must be a positive integer")
         if self.draft_prefix not in ("aligned", "mature_v", "deep_kv"):
             raise ValueError(f"unknown draft prefix {self.draft_prefix!r}")
-        if self.spec_prob < 0 or self.spec_margin < 0:
-            raise ValueError("speculation gates must be >= 0")
+        if not 0 <= self.spec_prob <= 1 or not 0 <= self.spec_margin <= 1:
+            raise ValueError("speculation gates must be in [0, 1]")
