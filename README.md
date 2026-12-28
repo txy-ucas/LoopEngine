@@ -14,6 +14,10 @@ Weights are reused across loops, the KV cache is managed per loop, and depth-1 s
 
 </div>
 
+**Contents:** [Benchmark highlights](#benchmark-highlights) · [How it works](#how-it-works) · [Quickstart](#quickstart) · [Repository layout](#repository-layout) · [Benchmark reports](#benchmark-reports) · [Research & engineering notes](#research--engineering-notes)
+
+---
+
 ## Benchmark highlights
 
 On `data/edge_suite.json` (batch = 1, greedy), Round 4 LoopEngine with depth-1 LoopSpec and the margin gate reaches **94.5 tok/s** on short chat, **90.6 tok/s** on GSM8K, and **107.4 tok/s** on long prefill. The mlx-lm baseline recorded earlier on the same suite is **71.2**, **67.9**, and **69.5 tok/s**. Every speculative output matched the compiled greedy baseline token for token.
@@ -22,7 +26,7 @@ On `data/edge_suite.json` (batch = 1, greedy), Round 4 LoopEngine with depth-1 L
 
 ### Decode throughput (tok/s)
 
-| Scenario | mlx-lm 0.32.2 + Ouro adapter | LoopEngine compiled baseline (Round 4 run) | LoopEngine Round 4 (depth-1 + margin gate 0.02) | R4 vs mlx-lm | R4 vs R4 baseline |
+| Scenario | mlx-lm 0.32.2<br>+ Ouro adapter | LoopEngine<br>compiled baseline (Round 4 run) | LoopEngine Round 4<br>(depth-1 + margin gate 0.02) | R4 vs<br>mlx-lm | R4 vs<br>R4 baseline |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Short chat (mean of 4) | 71.2 | 71.3 | **94.5** | 1.33× | 1.33× |
 | Japan chat | not reported | 70.7 | **108.6** | — | 1.54× |
@@ -31,16 +35,19 @@ On `data/edge_suite.json` (batch = 1, greedy), Round 4 LoopEngine with depth-1 L
 | Shared prefix (mean of 4) | not reported | 62.6 | **124.1** | — | 1.98× |
 | Long prefill | 69.5 | 74.1 | **107.4** | 1.55× | 1.45× |
 
-Sources: mlx-lm column from [`docs/edge_baseline.md`](docs/edge_baseline.md) (median decode tok/s). Round 4 columns from [`docs/loopspec_r4.md`](docs/loopspec_r4.md) and [`docs/loopspec_r4_gate.json`](docs/loopspec_r4_gate.json) (scenario rows are means of the per-prompt values). Speedups are computed from the rounded values in this table.
+<sub>Sources: mlx-lm column from [`docs/edge_baseline.md`](docs/edge_baseline.md) (median decode tok/s). Round 4 columns from [`docs/loopspec_r4.md`](docs/loopspec_r4.md) and [`docs/loopspec_r4_gate.json`](docs/loopspec_r4_gate.json) (scenario rows are means of the per-prompt values). Speedups are computed from the rounded values in this table.</sub>
 
-> **Scope & methodology**
->
-> - **Model:** `mlx-community/Ouro-1.4B-4bit` for both mlx-lm and LoopEngine, 4 loops, `full` cache.
-> - **Setup:** batch size 1, greedy decoding, suite `data/edge_suite.json`: four short chat turns, four GSM8K questions, four requests sharing one system prefix, and one longer prefill (197 tokens). The on-device baseline was measured on a virtual Apple M5 Pro with 10 GiB unified memory.
-> - **Lossless:** Round 4 reports that every speculative row matched the compiled greedy baseline token for token. Approximate modes (`decode_last`, `kv_int8`, early exit) are not part of this comparison.
-> - **Two different runs:** mlx-lm was measured in the earlier on-device baseline run and was **not** re-measured alongside Round 4. Its figures are medians; the Round 4 scenario figures are means. The Round 4 compiled baseline (71.3 / 70.2 / 74.1) sits close to mlx-lm (71.2 / 67.9 / 69.5), so it is shown next to mlx-lm as a same-suite reference. mlx-lm decode for the individual Japan and rewrite prompts and for the shared-prefix scenario is not recorded in the repo.
-> - **Known regression inside Round 4:** the margin gate lowered GSM8K prompt 1 from 106.7 tok/s (host depth 1) to 79.8 tok/s, still above its 68.8 tok/s baseline. No gated prompt fell below its baseline in that run.
-> - **Not benchmarked yet:** sampling temperatures above 0, batch sizes above 1, other models (Huginn), and suffix-retrieval drafting.
+<details>
+<summary><b>Scope &amp; methodology</b></summary>
+
+- **Model:** `mlx-community/Ouro-1.4B-4bit` for both mlx-lm and LoopEngine, 4 loops, `full` cache.
+- **Setup:** batch size 1, greedy decoding, suite `data/edge_suite.json`: four short chat turns, four GSM8K questions, four requests sharing one system prefix, and one longer prefill (197 tokens). The on-device baseline was measured on a virtual Apple M5 Pro with 10 GiB unified memory.
+- **Lossless:** Round 4 reports that every speculative row matched the compiled greedy baseline token for token. Approximate modes (`decode_last`, `kv_int8`, early exit) are not part of this comparison.
+- **Two different runs:** mlx-lm was measured in the earlier on-device baseline run and was **not** re-measured alongside Round 4. Its figures are medians; the Round 4 scenario figures are means. The Round 4 compiled baseline (71.3 / 70.2 / 74.1) sits close to mlx-lm (71.2 / 67.9 / 69.5), so it is shown next to mlx-lm as a same-suite reference. mlx-lm decode for the individual Japan and rewrite prompts and for the shared-prefix scenario is not recorded in the repo.
+- **Known regression inside Round 4:** the margin gate lowered GSM8K prompt 1 from 106.7 tok/s (host depth 1) to 79.8 tok/s, still above its 68.8 tok/s baseline. No gated prompt fell below its baseline in that run.
+- **Not benchmarked yet:** sampling temperatures above 0, batch sizes above 1, other models (Huginn), and suffix-retrieval drafting.
+
+</details>
 
 ### Progression across rounds
 
@@ -53,9 +60,11 @@ Sources: mlx-lm column from [`docs/edge_baseline.md`](docs/edge_baseline.md) (me
 | Shared prefix | 83.4 (1.32×) | 84.3 (1.30×) | 75.6 (1.26×) | 124.1 (1.98×) |
 | Long prefill | 94.0 (1.30×) | 96.5 (1.32×) | 100.4 (1.45×) | 107.4 (1.45×) |
 
-Each speedup is relative to the compiled baseline measured in the same round. Rounds were separate runs, so compare speedups rather than absolute tok/s across rounds. Sources: [`docs/loopspec_bench.md`](docs/loopspec_bench.md), [`docs/loopspec_r2.md`](docs/loopspec_r2.md), [`docs/loopspec_r3.md`](docs/loopspec_r3.md), [`docs/loopspec_r4.md`](docs/loopspec_r4.md).
+<sub>Each speedup is relative to the compiled baseline measured in the same round. Rounds were separate runs, so compare speedups rather than absolute tok/s across rounds. Sources: [`docs/loopspec_bench.md`](docs/loopspec_bench.md), [`docs/loopspec_r2.md`](docs/loopspec_r2.md), [`docs/loopspec_r3.md`](docs/loopspec_r3.md), [`docs/loopspec_r4.md`](docs/loopspec_r4.md).</sub>
 
 Before speculation, the on-device baseline brought LoopEngine level with mlx-lm: short chat went from 21.3 tok/s (and about 7 tok/s after the long prefill) to 70.3 tok/s, against 71.2 tok/s for mlx-lm. The fix was a per-plane 4D KV cache that grows in steps of 256, a compiled single-token decode step, and `mx.async_eval` sampling ([`docs/edge_baseline.md`](docs/edge_baseline.md)).
+
+---
 
 ## How it works
 
@@ -94,6 +103,8 @@ flowchart LR
 - **Huginn-style:** prelude → looped core (input re-injected each loop) → coda, interleaved RoPE, QK bias. Loads `tomg-group-umd/huginn-0125` (weights are about 15 GB and need enough unified memory).
 - **Built-in tiny model:** a byte-level Ouro-style model for local training, tests, and cache-policy comparisons.
 
+---
+
 ## Quickstart
 
 Requires macOS on Apple silicon and Python 3.11+.
@@ -103,14 +114,14 @@ python3 -m pip install -e ".[dev]"
 loopengine doctor
 ```
 
-Train and run the built-in model:
+**Train and run the built-in model**
 
 ```bash
 loopengine train-tiny --steps 800
 loopengine generate --model tiny --prompt "Loop transformers reuse" --loops 4 --cache full
 ```
 
-Download and run Ouro 4-bit:
+**Download and run Ouro 4-bit**
 
 ```bash
 loopengine pull ouro-1.4b-4bit
@@ -118,13 +129,13 @@ loopengine generate --model ouro-1.4b-4bit --prompt "The looped transformer" --c
 loopengine generate --model ouro-1.4b-4bit --prompt "What is 3+5?" --reuse-prefix
 ```
 
-Compare cache policies and loop depth:
+**Compare cache policies and loop depth**
 
 ```bash
 loopengine bench --model tiny --max-tokens 24
 ```
 
-Local server, bound to `127.0.0.1` by default:
+**Local server** (bound to `127.0.0.1` by default)
 
 ```bash
 loopengine serve --model tiny --port 8080
@@ -132,8 +143,10 @@ loopengine serve --model tiny --port 8080
 
 Open `http://127.0.0.1:8080`. Endpoints:
 
-- `POST /v1/completions`
-- `POST /v1/chat/completions`
+| Method | Endpoint |
+| --- | --- |
+| `POST` | `/v1/completions` |
+| `POST` | `/v1/chat/completions` |
 
 Requests may include `loops`, `cache_policy`, `halt`, and `halt_threshold`.
 
@@ -162,20 +175,22 @@ python3 scripts/edge_bench.py --engine loopengine-spec --out /tmp/edge-spec.json
 python3 scripts/loopspec_r4_bench.py
 ```
 
-`scripts/edge_bench.py` also accepts `--engine llama.cpp` and `--profile`. Speculation is configured through `GenerateConfig` fields (`speculate`, `spec_margin`, `draft_prefix`, and others) in `src/loopengine/config.py`; the `loopengine` command line does not expose a speculation flag. The committed `scripts/loopspec_r4_bench.py` runs the margins 0.05 and 0.10; the margin 0.02 results are stored in `docs/loopspec_r4_gate.json`.
+<sub>`scripts/edge_bench.py` also accepts `--engine llama.cpp` and `--profile`. Speculation is configured through `GenerateConfig` fields (`speculate`, `spec_margin`, `draft_prefix`, and others) in `src/loopengine/config.py`; the `loopengine` command line does not expose a speculation flag. The committed `scripts/loopspec_r4_bench.py` runs the margins 0.05 and 0.10; the margin 0.02 results are stored in `docs/loopspec_r4_gate.json`.</sub>
+
+---
 
 ## Repository layout
 
-```
-src/loopengine/    engine (runtime, cache, radix prefix reuse, speculation, server)
-scripts/           edge-suite and LoopSpec benchmark scripts
-tests/             pytest suite
-data/              edge suite, GSM8K edge subset, tiny-model corpus
-models/tiny-loop/  trained built-in weights
-models/hf/         pulled checkpoints (not committed)
-docs/              benchmark reports, research notes, engineering notes
-docs/assets/       benchmark charts
-```
+| Path | Contents |
+| --- | --- |
+| `src/loopengine/` | engine (runtime, cache, radix prefix reuse, speculation, server) |
+| `scripts/` | edge-suite and LoopSpec benchmark scripts |
+| `tests/` | pytest suite |
+| `data/` | edge suite, GSM8K edge subset, tiny-model corpus |
+| `models/tiny-loop/` | trained built-in weights |
+| `models/hf/` | pulled checkpoints (not committed) |
+| `docs/` | benchmark reports, research notes, engineering notes |
+| `docs/assets/` | benchmark charts |
 
 ## Benchmark reports
 
