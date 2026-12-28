@@ -19,6 +19,7 @@ class _Node:
     keys: list[mx.array] = field(default_factory=list)
     values: list[mx.array] = field(default_factory=list)
     children: OrderedDict[int, _Node] = field(default_factory=OrderedDict)
+    logits: mx.array | None = None
 
 
 @dataclass
@@ -26,6 +27,7 @@ class PrefixHit:
     length: int
     keys: list[mx.array]
     values: list[mx.array]
+    logits: mx.array | None = None
 
 
 class RadixPrefixCache:
@@ -45,10 +47,13 @@ class RadixPrefixCache:
             self.bytes = 0
             self._context = context
 
-    def match(self, tokens: list[int]) -> PrefixHit | None:
+    def match(
+        self, tokens: list[int], *, for_generation: bool = False
+    ) -> PrefixHit | None:
         node = self.root
         index = 0
         spans = []
+        logits = None
         while index < len(tokens):
             first = tokens[index]
             child = node.children.get(first)
@@ -56,6 +61,15 @@ class RadixPrefixCache:
                 break
             node.children.move_to_end(first)
             take = _common(child.edge, tokens, index)
+            if index + take == len(tokens):
+                if take == len(child.edge):
+                    logits = child.logits
+                if for_generation and logits is None:
+                    # A shorter query may end inside an existing edge. Only
+                    # replay its last token if no prediction is cached there.
+                    take -= 1
+                    if take == 0:
+                        break
             spans.append(
                 (child.keys, child.values)
                 if take == len(child.edge)
@@ -78,7 +92,7 @@ class RadixPrefixCache:
                 [mx.concatenate(parts, axis=2) for parts in zip(*planes, strict=True)]
                 for planes in zip(*spans, strict=True)
             )
-        return PrefixHit(index, keys, values)
+        return PrefixHit(index, keys, values, logits)
 
     def insert(
         self, tokens: list[int], keys: list[mx.array], values: list[mx.array]
@@ -97,7 +111,9 @@ class RadixPrefixCache:
             _span_bytes(keys, values) // len(tokens),
         )
 
-    def insert_cache(self, tokens: list[int], cache: LoopKVCache) -> None:
+    def insert_cache(
+        self, tokens: list[int], cache: LoopKVCache, logits: mx.array | None = None
+    ) -> None:
         """Export only a new suffix. An exact repeat needs no KV export."""
         # Prefix edges store floating-point vectors, including for kv_int8.
         size = (
@@ -108,13 +124,24 @@ class RadixPrefixCache:
             * cache.head_dim
             * int(cache.dtype.size)
         )
-        self._insert(tokens, cache.export_span, size)
+        self._insert(tokens, cache.export_span, size, logits)
 
     def _insert(
-        self, tokens: list[int], export: Callable[[int, int], _Span], token_bytes: int
+        self,
+        tokens: list[int],
+        export: Callable[[int, int], _Span],
+        token_bytes: int,
+        logits: mx.array | None = None,
     ) -> None:
         # Never materialize more than one cache budget for a very long prompt.
         end = min(len(tokens), self.max_bytes // token_bytes)
+        if end == 0:
+            return
+        if (
+            logits is not None
+            and len(tokens) * token_bytes + logits.nbytes > self.max_bytes
+        ):
+            logits = None
         start = 0
         node = self.root
         while start < end:
@@ -123,25 +150,32 @@ class RadixPrefixCache:
             if child is None:
                 keys, values = export(start, end)
                 mx.eval(keys, values)
-                node.children[first] = _Node(tuple(tokens[start:end]), keys, values)
+                child = _Node(tuple(tokens[start:end]), keys, values)
+                node.children[first] = child
                 self.bytes += _span_bytes(keys, values)
-                self._evict_if_needed()
-                return
+                node = child
+                break
             node.children.move_to_end(first)
             shared = _common(child.edge, tokens, start)
-            if start + shared >= end:
+            if start + shared >= end and logits is None:
                 return
             if shared < len(child.edge):
                 self._split(child, shared)
             node = child
             start += shared
+        if logits is not None and node.logits is None:
+            node.logits = logits
+            self.bytes += logits.nbytes
+        self._evict_if_needed()
 
     def _split(self, node: _Node, at: int) -> None:
         tail = _Node(
             node.edge[at:],
             *_slice(node.keys, node.values, at, len(node.edge)),
             node.children,
+            node.logits,
         )
+        node.logits = None
         node.edge = node.edge[:at]
         node.keys, node.values = _slice(node.keys, node.values, 0, at)
         node.children = OrderedDict([(tail.edge[0], tail)])
@@ -158,6 +192,8 @@ class RadixPrefixCache:
                 child = next(iter(parent.children.values()))
             del parent.children[child.edge[0]]
             self.bytes -= _span_bytes(child.keys, child.values)
+            if child.logits is not None:
+                self.bytes -= child.logits.nbytes
 
 
 def _common(edge: tuple[int, ...], tokens: list[int], start: int) -> int:

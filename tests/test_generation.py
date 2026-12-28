@@ -27,7 +27,7 @@ def test_zero_and_one_token_budgets(engine, options):
     one = engine.generate(
         prompt, GenerateConfig(max_tokens=1, reuse_prefix=True, **options)
     )
-    assert one.reused_tokens == len(prompt) - 1
+    assert one.reused_tokens == len(prompt)
     assert one.generated_tokens == len(one.token_ids) == 1
     assert one.mean_loops == 4
     assert one.decode_tok_s >= 0

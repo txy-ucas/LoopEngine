@@ -64,7 +64,9 @@ class Engine:
         max_seq = len(ids) + config.max_tokens + 1
         cache = self.model.make_cache(max_seq, config.cache_policy, loops, config.ring_slots)
 
+        t0 = time.perf_counter()
         reused = 0
+        logits = None
         prefill_ids = ids
         # Huginn initializes a random state per chunk. Adaptive halting uses
         # the chunk's last token, and a wrapping ring overwrites earlier loops.
@@ -77,20 +79,23 @@ class Engine:
         )
         if reuse:
             self.prefix_cache.select_context(
-                (loops, config.cache_policy, config.halt, config.halt_threshold)
+                (loops, config.cache_policy, config.halt, config.halt_threshold, config.prefill_chunk)
             )
-            # Reserve the final token for logits. Count exactly one lookup.
-            hit = self.prefix_cache.match(ids[:-1]) if len(ids) > 1 else None
+            hit = self.prefix_cache.match(ids, for_generation=True)
             if hit is not None:
                 cache.import_prefix(hit.keys, hit.values)
                 prefill_ids = ids[hit.length :]
                 reused = hit.length
+                logits = hit.logits
 
-        t0 = time.perf_counter()
-        logits, loops_ran, halts = self._prefill(prefill_ids, cache, loops, config)
+        if logits is None:
+            logits, loops_ran, halts = self._prefill(prefill_ids, cache, loops, config)
+            if reuse:
+                self.prefix_cache.insert_cache(ids, cache, logits)
+        else:
+            loops_ran = min(loops, int(config.halt_threshold)) if config.halt == "fixed" else loops
+            halts = int(loops_ran < loops)
         prefill_s = time.perf_counter() - t0
-        if reuse:
-            self.prefix_cache.insert_cache(ids, cache)
         cache.begin_decode()
         if config.max_tokens == 0:
             # A zero-length request may warm the prefix tree, but must never
