@@ -66,12 +66,22 @@ class Engine:
 
         reused = 0
         prefill_ids = ids
-        if config.reuse_prefix and len(ids) > 1:
-            hit = self.prefix_cache.match(ids)
-            # The last prompt token still has to run, otherwise there are no logits.
-            if hit is not None and hit.length >= len(ids):
-                hit = self.prefix_cache.match(ids[:-1])
-            if hit is not None and 0 < hit.length < len(ids):
+        # Huginn initializes a random state per chunk. Adaptive halting uses
+        # the chunk's last token, and a wrapping ring overwrites earlier loops.
+        # Their prefix states need not match a cold prefill of the new prompt.
+        reuse = (
+            config.reuse_prefix
+            and self.model.family == "ouro"
+            and config.halt in ("off", "fixed")
+            and (config.cache_policy != "ring" or config.ring_slots >= loops)
+        )
+        if reuse:
+            self.prefix_cache.select_context(
+                (loops, config.cache_policy, config.halt, config.halt_threshold)
+            )
+            # Reserve the final token for logits. Count exactly one lookup.
+            hit = self.prefix_cache.match(ids[:-1]) if len(ids) > 1 else None
+            if hit is not None:
                 cache.import_prefix(hit.keys, hit.values)
                 prefill_ids = ids[hit.length :]
                 reused = hit.length
@@ -80,9 +90,8 @@ class Engine:
         logits, loops_ran, halts = self._prefill(prefill_ids, cache, loops, config)
         mx.eval(logits)
         prefill_s = time.perf_counter() - t0
-        if config.reuse_prefix:
-            keys, values = cache.export_span(0, len(ids))
-            self.prefix_cache.insert(ids, keys, values)
+        if reuse:
+            self.prefix_cache.insert_cache(ids, cache)
         cache.begin_decode()
         use_spec = (
             config.speculate

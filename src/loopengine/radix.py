@@ -1,23 +1,24 @@
-"""Radix tree for loop-transformer prefix KV reuse.
-
-A node edge stores the token span and the KV for every loop plane of that span.
-A later request that shares a prefix walks the tree, concatenates the matched
-KV, and prefills only the unmatched suffix.
-"""
+"""Radix tree storing one copy of each shared span of prefix KV."""
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import mlx.core as mx
+
+from loopengine.cache import LoopKVCache
+
+_Span = tuple[list[mx.array], list[mx.array]]
 
 
 @dataclass
 class _Node:
     edge: tuple[int, ...] = ()
-    keys: list[mx.array] | None = None
-    values: list[mx.array] | None = None
-    children: dict[int, "_Node"] = field(default_factory=dict)
+    keys: list[mx.array] = field(default_factory=list)
+    values: list[mx.array] = field(default_factory=list)
+    children: OrderedDict[int, _Node] = field(default_factory=OrderedDict)
 
 
 @dataclass
@@ -35,111 +36,144 @@ class RadixPrefixCache:
         self.hits = 0
         self.misses = 0
         self.reused_tokens = 0
+        self._context: tuple | None = None
+
+    def select_context(self, context: tuple) -> None:
+        """Drop incompatible planes while keeping a single bounded memory budget."""
+        if context != self._context:
+            self.root = _Node()
+            self.bytes = 0
+            self._context = context
 
     def match(self, tokens: list[int]) -> PrefixHit | None:
         node = self.root
         index = 0
-        keys: list[mx.array] | None = None
-        values: list[mx.array] | None = None
+        spans = []
         while index < len(tokens):
-            child = node.children.get(tokens[index])
-            if child is None or child.keys is None or child.values is None:
+            first = tokens[index]
+            child = node.children.get(first)
+            if child is None:
                 break
-            edge = child.edge
-            take = 0
-            limit = min(len(edge), len(tokens) - index)
-            while take < limit and edge[take] == tokens[index + take]:
-                take += 1
-            if take == 0:
-                break
-            span_k = [k[:, :, :take, :] for k in child.keys]
-            span_v = [v[:, :, :take, :] for v in child.values]
-            keys = span_k if keys is None else [mx.concatenate([a, b], axis=2) for a, b in zip(keys, span_k)]
-            values = span_v if values is None else [mx.concatenate([a, b], axis=2) for a, b in zip(values, span_v)]
+            node.children.move_to_end(first)
+            take = _common(child.edge, tokens, index)
+            spans.append(
+                (child.keys, child.values)
+                if take == len(child.edge)
+                else _slice(child.keys, child.values, 0, take)
+            )
             index += take
-            if take < len(edge):
+            if take < len(child.edge):
                 break
             node = child
-        if index == 0 or keys is None or values is None:
+        if not spans:
             self.misses += 1
             return None
         self.hits += 1
         self.reused_tokens += index
-        mx.eval(keys, values)
+        if len(spans) == 1:
+            keys, values = spans[0]
+        else:
+            # Join each plane once, even for a path with many short edges.
+            keys, values = (
+                [mx.concatenate(parts, axis=2) for parts in zip(*planes, strict=True)]
+                for planes in zip(*spans, strict=True)
+            )
         return PrefixHit(index, keys, values)
 
-    def insert(self, tokens: list[int], keys: list[mx.array], values: list[mx.array]) -> None:
+    def insert(
+        self, tokens: list[int], keys: list[mx.array], values: list[mx.array]
+    ) -> None:
         if not tokens:
             return
-        if keys[0].shape[2] != len(tokens):
+        if (
+            not keys
+            or len(keys) != len(values)
+            or any(x.shape[2] != len(tokens) for x in keys + values)
+        ):
             raise ValueError("KV span length must equal token count")
-        self._insert(self.root, tuple(tokens), keys, values, 0)
-        self._evict_if_needed()
+        self._insert(
+            tokens,
+            lambda start, end: _slice(keys, values, start, end),
+            _span_bytes(keys, values) // len(tokens),
+        )
+
+    def insert_cache(self, tokens: list[int], cache: LoopKVCache) -> None:
+        """Export only a new suffix. An exact repeat needs no KV export."""
+        # Prefix edges store floating-point vectors, including for kv_int8.
+        size = (
+            2
+            * cache.n_planes
+            * cache.batch
+            * cache.n_kv_heads
+            * cache.head_dim
+            * int(cache.dtype.size)
+        )
+        self._insert(tokens, cache.export_span, size)
 
     def _insert(
-        self,
-        node: _Node,
-        tokens: tuple[int, ...],
-        keys: list[mx.array],
-        values: list[mx.array],
-        start: int,
+        self, tokens: list[int], export: Callable[[int, int], _Span], token_bytes: int
     ) -> None:
-        if start >= len(tokens):
-            return
-        first = tokens[start]
-        child = node.children.get(first)
-        if child is None:
-            leaf = _Node(
-                edge=tokens[start:],
-                keys=[mx.contiguous(k[:, :, start:, :]) for k in keys],
-                values=[mx.contiguous(v[:, :, start:, :]) for v in values],
-            )
-            mx.eval(leaf.keys, leaf.values)
-            node.children[first] = leaf
-            self.bytes += _span_bytes(leaf.keys, leaf.values)
-            return
-        edge = child.edge
-        shared = 0
-        limit = min(len(edge), len(tokens) - start)
-        while shared < limit and edge[shared] == tokens[start + shared]:
-            shared += 1
-        if shared < len(edge):
-            self._split(child, shared)
-        self._insert(child, tokens, keys, values, start + shared)
+        # Never materialize more than one cache budget for a very long prompt.
+        end = min(len(tokens), self.max_bytes // token_bytes)
+        start = 0
+        node = self.root
+        while start < end:
+            first = tokens[start]
+            child = node.children.get(first)
+            if child is None:
+                keys, values = export(start, end)
+                mx.eval(keys, values)
+                node.children[first] = _Node(tuple(tokens[start:end]), keys, values)
+                self.bytes += _span_bytes(keys, values)
+                self._evict_if_needed()
+                return
+            node.children.move_to_end(first)
+            shared = _common(child.edge, tokens, start)
+            if start + shared >= end:
+                return
+            if shared < len(child.edge):
+                self._split(child, shared)
+            node = child
+            start += shared
 
     def _split(self, node: _Node, at: int) -> None:
         tail = _Node(
-            edge=node.edge[at:],
-            keys=[mx.contiguous(k[:, :, at:, :]) for k in node.keys or []],
-            values=[mx.contiguous(v[:, :, at:, :]) for v in node.values or []],
-            children=node.children,
+            node.edge[at:],
+            *_slice(node.keys, node.values, at, len(node.edge)),
+            node.children,
         )
         node.edge = node.edge[:at]
-        node.keys = [mx.contiguous(k[:, :, :at, :]) for k in node.keys or []]
-        node.values = [mx.contiguous(v[:, :, :at, :]) for v in node.values or []]
-        node.children = {tail.edge[0]: tail} if tail.edge else {}
+        node.keys, node.values = _slice(node.keys, node.values, 0, at)
+        node.children = OrderedDict([(tail.edge[0], tail)])
         mx.eval(node.keys, node.values, tail.keys, tail.values)
 
     def _evict_if_needed(self) -> None:
-        # Prefix entries are small relative to the default budget. If the tree
-        # grows past the budget, drop the root's oldest child edge.
+        # Most chat prompts share a BOS token. Evict cold leaves before the
+        # shared path rather than flushing the entire tree at that token.
         while self.bytes > self.max_bytes and self.root.children:
-            first = next(iter(self.root.children))
-            dropped = self.root.children.pop(first)
-            self.bytes -= _tree_bytes(dropped)
+            parent = self.root
+            child = next(iter(parent.children.values()))
+            while child.children:
+                parent = child
+                child = next(iter(parent.children.values()))
+            del parent.children[child.edge[0]]
+            self.bytes -= _span_bytes(child.keys, child.values)
 
 
-def _span_bytes(keys: list[mx.array] | None, values: list[mx.array] | None) -> int:
-    if not keys or not values:
-        return 0
-    total = 0
-    for arr in keys + values:
-        total += int(arr.size) * int(arr.dtype.size)
-    return total
+def _common(edge: tuple[int, ...], tokens: list[int], start: int) -> int:
+    limit = min(len(edge), len(tokens) - start)
+    shared = 0
+    while shared < limit and edge[shared] == tokens[start + shared]:
+        shared += 1
+    return shared
 
 
-def _tree_bytes(node: _Node) -> int:
-    total = _span_bytes(node.keys, node.values)
-    for child in node.children.values():
-        total += _tree_bytes(child)
-    return total
+def _slice(keys: list[mx.array], values: list[mx.array], start: int, end: int) -> _Span:
+    return (
+        [mx.contiguous(k[:, :, start:end, :]) for k in keys],
+        [mx.contiguous(v[:, :, start:end, :]) for v in values],
+    )
+
+
+def _span_bytes(keys: list[mx.array], values: list[mx.array]) -> int:
+    return sum(int(arr.size) * int(arr.dtype.size) for arr in keys + values)
