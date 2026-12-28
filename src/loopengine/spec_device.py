@@ -60,7 +60,7 @@ def spec_step(model: LoopModel, state: dict, loops: int, draft_depth: int, max_t
     # Verify before drafting so a slot that just finished can be reused.
     # Drafting first needs a fifth slot, because four live branches fill B=4.
     state = _verify(model, state, loops, max_tokens, eos_id, finished)
-    state = _draft(model, state, active, depth, draft_depth, state["finished"])
+    state = _draft(model, state, draft_depth, max_tokens)
     return state
 
 
@@ -137,10 +137,17 @@ def _advance(model, state, active, capacity, loops):
     return hidden, keys, values
 
 
-def _draft(model, state, active, depth, draft_depth, finished):
+def _draft(model, state, draft_depth, max_tokens):
     logits = model.lm_head(state["hidden"])
     proposal = mx.argmax(logits[:, -1, :], axis=-1).astype(mx.int32)
-    need = active * (depth == draft_depth) * (1 - state["has_draft"]) * (1 - finished)
+    # Verification can have killed a child or recycled its slot. Only the
+    # post-verification state can safely start new branches.
+    last = state["length"] + max_tokens - state["emitted"]
+    need = (
+        state["alive"] * (state["depth"] == draft_depth)
+        * (1 - state["has_draft"]) * (1 - state["finished"])
+        * (state["pos"] + 1 < last)
+    )
     for b in range(B):
         free = mx.argmin(state["alive"]).astype(mx.int32)
         has_free = mx.any(state["alive"] == 0)

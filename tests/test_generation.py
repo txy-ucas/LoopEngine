@@ -211,5 +211,43 @@ def test_compiled_int8_uses_only_quantized_buffers(engine):
         actual = compiled.decode_step(fn, token, mx.array(compiled.offset))
         assert compiled.offset == eager.offset
         assert mx.allclose(actual, expected, atol=1e-3).item()
-        assert compiled.allocated_bytes() == compiled.capacity * compiled.bytes_per_token
+        assert (
+            compiled.allocated_bytes() == compiled.capacity * compiled.bytes_per_token
+        )
         assert all(x is None for x in compiled.keys + compiled.values)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"draft_depth": 2},
+        {"spec_margin": 0.1},
+        {"spec_prob": 0.25, "spec_dynamic": True},
+        {"second_draft": True},
+        {"device_spec": True, "spec_k": 1},
+        {"device_spec": True, "spec_k": 5},
+        {"device_spec": True, "spec_k": 64},
+    ],
+)
+def test_speculation_matches_greedy_across_cache_growth(engine, options):
+    prompt = "ab" * 127
+    cfg = {"loops": 3, "max_tokens": 9, "stop_on_eos": False}
+    greedy = engine.generate(prompt, GenerateConfig(**cfg))
+    result = engine.generate(prompt, GenerateConfig(**cfg, speculate=True, **options))
+    assert result.token_ids == greedy.token_ids
+    assert result.cache_bytes == greedy.cache_bytes
+    assert result.extras["verified"] == len(result.token_ids) - 1
+    assert result.extras["tokens_per_step"] == 8 / result.extras["recurrent_steps"]
+
+
+def test_device_stops_mid_window_on_eos(engine):
+    prompt = "arbitrary"
+    greedy = engine.generate(prompt, GenerateConfig(max_tokens=8))
+    engine.tokenizer.eos_id = greedy.token_ids[-1]
+    expected = engine.generate(prompt, GenerateConfig(max_tokens=11))
+    result = engine.generate(
+        prompt,
+        GenerateConfig(max_tokens=11, speculate=True, device_spec=True, spec_k=3),
+    )
+    assert result.token_ids == expected.token_ids
+    assert result.cache_bytes == expected.cache_bytes

@@ -364,20 +364,19 @@ class LoopModel:
             v = layer.v_proj(x).reshape(batch, 1, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
             q = rope(q, self.head_dim, theta, offsets, False)
             k = rope(k, self.head_dim, theta, offsets, False)
-            layer_keys = []
-            layer_values = []
+            # Each branch already has a contiguous KV plane. Join only the
+            # single-token attention results, not the entire cache capacity.
+            parts = []
             for b in range(batch):
                 slot = b * n_layers + layer_i
                 start = offsets[b : b + 1]
                 keys[slot] = mx.slice_update(keys[slot], k[b : b + 1].astype(keys[slot].dtype), start_indices=start, axes=(2,))
                 values[slot] = mx.slice_update(values[slot], v[b : b + 1].astype(values[slot].dtype), start_indices=start, axes=(2,))
-                layer_keys.append(keys[slot])
-                layer_values.append(values[slot])
-            key = mx.concatenate(layer_keys, axis=0)
-            value = mx.concatenate(layer_values, axis=0)
-            out = mx.fast.scaled_dot_product_attention(
-                q, key, value, scale=self.head_dim**-0.5, mask=mask
-            )
+                parts.append(mx.fast.scaled_dot_product_attention(
+                    q[b : b + 1], keys[slot], values[slot],
+                    scale=self.head_dim**-0.5, mask=mask[b : b + 1],
+                ))
+            out = mx.concatenate(parts, axis=0) if batch > 1 else parts[0]
             out = out.transpose(0, 2, 1, 3).reshape(batch, 1, self.n_heads * self.head_dim)
             x = layer.o_proj(out)
             x = rms_norm(x, layer.n2, eps)
