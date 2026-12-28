@@ -9,6 +9,7 @@ committed prefix.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 
 import mlx.core as mx
@@ -36,7 +37,7 @@ class SpecStats:
 
     @property
     def tokens_per_step(self) -> float:
-        return 0.0
+        return self.verified / self.recurrent_steps if self.recurrent_steps else 0.0
 
 
 @dataclass
@@ -53,12 +54,9 @@ class _Branch:
     child2: int | None = None
     verified: bool = False
     alive: bool = True
-    keys: list[mx.array | None] = field(default_factory=list)
-    values: list[mx.array | None] = field(default_factory=list)
     ready: list[bool] = field(default_factory=list)
     side: bool = False
     slot: int = -1
-    diverge: int = -1
 
 
 def speculate_decode(
@@ -86,26 +84,28 @@ def speculate_decode(
         raise ValueError("self-speculation is implemented for Ouro")
     if cache.policy != "full":
         raise ValueError("self-speculation currently requires the full KV policy")
+    if max_branches < 1:
+        raise ValueError("max_branches must be >= 1")
     if draft_depth < 1 or draft_depth >= loops:
         raise ValueError("draft depth must be between 1 and loops-1")
     second_depth = draft_depth + 1 if second_draft and draft_depth + 1 < loops else None
 
-    cache.allocate_fixed()
-    for batch in (1, 2, 3, 4):
-        _compiled_primary(model, batch, cache.capacity)
-    scratch = _Scratch(model, cache, slots=8)
     stats = SpecStats()
-    recent: list[int] = []
+    if max_tokens <= 0:
+        return [], stats
+    if max_tokens == 1 or (stop_on_eos and first_token == eos_id):
+        return [first_token], stats
+    stop_position = cache.offset + max_tokens - 1
+    scratch = _Scratch(model, cache, slots=max_branches) if second_depth is not None else None
+    recent = deque(maxlen=6)
     speculate_on = True
     probe_after = 0
     generated = [first_token]
-    if max_tokens <= 1 or (stop_on_eos and eos_id is not None and first_token == eos_id):
-        return generated, stats
 
     branches: dict[int, _Branch] = {}
     next_id = 0
 
-    def spawn(token: int, position: int, parent: int | None, side: bool = False, diverge: int = -1) -> _Branch:
+    def spawn(token: int, position: int, parent: int | None, side: bool = False) -> _Branch:
         nonlocal next_id
         hidden = model.embed(mx.array([[token]], dtype=mx.int32)).astype(model.dtype)
         slot = scratch.acquire() if side else -1
@@ -116,12 +116,9 @@ def speculate_decode(
             token=token,
             depth=0,
             hidden=hidden,
-            keys=[None] * cache.n_planes,
-            values=[None] * cache.n_planes,
             ready=[False] * cache.n_planes,
             side=side,
             slot=slot,
-            diverge=diverge if side else position,
         )
         branches[next_id] = branch
         next_id += 1
@@ -137,11 +134,11 @@ def speculate_decode(
         active = [b for b in live() if b.depth < loops]
         if not active:
             # The frontier finished verification and no child survived.
-            parent = branches[frontier]
             token = generated[-1]
             root = spawn(token, cache.offset, None)
             frontier = root.bid
             active = [root]
+        cache.reserve(max(b.position for b in active) + 1)
         stats.max_branches = max(stats.max_branches, len(active))
         # Keep the verifying branch on its own loop planes. A deep prefix read
         # is only a side probe for the draft token.
@@ -150,11 +147,16 @@ def speculate_decode(
             for b in active
             if draft_prefix != "aligned" and b.depth + 1 == draft_depth and not b.side
         }
-        _advance(model, cache, scratch, branches, active, loops)
+        _advance(model, cache, scratch, branches, active)
         stats.recurrent_steps += 1
 
+        # On a single chain, the new draft and a completed verifier can
+        # share one head projection and one device-to-host synchronization.
+        verifier = branches[frontier]
+        paired = second_depth is None and verifier.depth == loops
+        verified_token = None
         for branch in active:
-            if branch.depth == draft_depth and branch.child1 is None and len(generated) < max_tokens:
+            if branch.depth == draft_depth and branch.child1 is None and branch.position + 1 < stop_position:
                 if sum(1 for b in live() if b.depth < loops) >= max_branches:
                     continue
                 if branch.side and not scratch.free:
@@ -167,18 +169,18 @@ def speculate_decode(
                     draft_hidden = _draft_probe(
                         model, cache, branch, probe_from[branch.bid], loops, draft_prefix
                     )
-                if spec_prob > 0 or spec_margin > 0:
-                    draft, prob, margin = _draft_readout(model, draft_hidden)
+                gated = spec_prob > 0 or spec_margin > 0
+                if gated or paired:
+                    draft, prob, margin, verified_token = _draft_readout(
+                        model, draft_hidden, verifier.hidden if paired else None, gated
+                    )
                     if (spec_prob > 0 and prob < spec_prob) or (spec_margin > 0 and margin < spec_margin):
                         stats.gated += 1
                         continue
                 else:
                     draft = _greedy(model, draft_hidden)
                 stats.drafted += 1
-                child = spawn(
-                    draft, branch.position + 1, branch.bid,
-                    side=branch.side, diverge=branch.diverge if branch.side else branch.position + 1,
-                )
+                child = spawn(draft, branch.position + 1, branch.bid, side=branch.side)
                 branch.draft1 = draft
                 branch.child1 = child.bid
             if (
@@ -190,7 +192,7 @@ def speculate_decode(
                 proposal = _greedy(model, branch.hidden)
                 if proposal != branch.draft1 and scratch.free and sum(1 for b in live() if b.depth < loops) < max_branches:
                     stats.drafted += 1
-                    child = spawn(proposal, branch.position + 1, branch.bid, side=True, diverge=branch.position + 1)
+                    child = spawn(proposal, branch.position + 1, branch.bid, side=True)
                     branch.draft2 = proposal
                     branch.child2 = child.bid
 
@@ -200,7 +202,7 @@ def speculate_decode(
             if branch.bid != frontier:
                 continue
             branch.verified = True
-            target = _greedy(model, branch.hidden)
+            target = verified_token if verified_token is not None else _greedy(model, branch.hidden)
             stats.verified += 1
             accepted = None
             if branch.draft1 is not None and branch.draft1 == target:
@@ -220,8 +222,6 @@ def speculate_decode(
                 if branch.draft1 is not None:
                     recent.append(0)
             if spec_dynamic:
-                if len(recent) > 6:
-                    recent.pop(0)
                 if speculate_on and len(recent) >= 4 and (sum(recent) / len(recent)) < 0.5:
                     speculate_on = False
                     probe_after = 4
@@ -231,22 +231,24 @@ def speculate_decode(
                     if probe_after <= 0:
                         speculate_on = True
 
-            _commit_branch(cache, scratch, branches, branch)
+            _commit_branch(cache, branch)
             branch.alive = False
+            # Finished or rejected branches are never read again. Keeping them
+            # made live-branch scans quadratic and pinned old hidden states.
+            branches = {bid: b for bid, b in branches.items() if b.alive}
             generated.append(target)
             if len(generated) >= max_tokens or (stop_on_eos and eos_id is not None and target == eos_id):
                 return generated, stats
             if accepted is not None and branches[accepted].alive:
                 frontier = accepted
+                if branches[frontier].side:
+                    _promote(cache, scratch, branches, branches[frontier])
             else:
                 nxt = spawn(target, cache.offset, None)
                 frontier = nxt.bid
             break
 
     return generated, stats
-
-
-_COMPILED: dict[tuple, object] = {}
 
 
 class _Scratch:
@@ -267,7 +269,7 @@ class _Scratch:
             self.free.append(slot)
 
 
-def _advance(model, cache, scratch, branches, active, loops) -> None:
+def _advance(model, cache, scratch, branches, active) -> None:
     primary = [b for b in active if not b.side]
     side = [b for b in active if b.side]
     if primary:
@@ -282,7 +284,6 @@ def _draft_probe(model, cache, branch, hidden, loops, draft_prefix):
     committed = mx.array(cache.offset, dtype=mx.int32)
     keys, values, mature_keys, mature_values = [], [], [], []
     for layer_i in range(n_layers):
-        plane = branch.depth * n_layers + layer_i
         # The branch has already advanced, so its draft plane is depth-1.
         plane = (branch.depth - 1) * n_layers + layer_i
         mature = (loops - 1) * n_layers + layer_i
@@ -290,7 +291,7 @@ def _draft_probe(model, cache, branch, hidden, loops, draft_prefix):
         values.append(cache.values[plane])
         mature_keys.append(cache.keys[mature])
         mature_values.append(cache.values[mature])
-    probed, _, _ = _compiled_draft(model, 1, cache.capacity, draft_prefix)(
+    probed, _, _ = model.compile_ouro_draft_loop(1, cache.capacity, draft_prefix)(
         hidden, offsets, committed, keys, values, mature_keys, mature_values
     )
     return probed
@@ -307,7 +308,7 @@ def _advance_primary(model, cache, active) -> None:
             plane = branch.depth * n_layers + layer_i
             keys.append(cache.keys[plane])
             values.append(cache.values[plane])
-    hidden, keys, values = _compiled_primary(model, batch, cache.capacity)(hidden, offsets, keys, values)
+    hidden, keys, values = model.compile_ouro_branch_loop(batch, cache.capacity)(hidden, offsets, keys, values)
     for i, branch in enumerate(active):
         branch.hidden = hidden[i : i + 1]
         for layer_i in range(n_layers):
@@ -324,9 +325,10 @@ def _advance_side(model, cache, scratch, branches, active) -> None:
     batch = len(active)
     hidden = mx.concatenate([b.hidden for b in active], axis=0)
     offsets = mx.array([b.position for b in active], dtype=mx.int32)
-    diverge = mx.array([b.diverge for b in active], dtype=mx.int32)
+    paths = [_side_path(branches, b, scratch.slots) for b in active]
+    diverge = mx.array([start for start, _ in paths], dtype=mx.int32)
     slot_ids = mx.array([b.slot for b in active], dtype=mx.int32)
-    slot_mask = mx.array([_visible_slots(branches, b, scratch.slots) for b in active])
+    slot_mask = mx.array([mask for _, mask in paths])
     keys, values, scratch_k, scratch_v = [], [], [], []
     for branch in active:
         for layer_i in range(n_layers):
@@ -335,7 +337,7 @@ def _advance_side(model, cache, scratch, branches, active) -> None:
             values.append(cache.values[plane])
             scratch_k.append(scratch.keys[plane])
             scratch_v.append(scratch.values[plane])
-    hidden, scratch_k, scratch_v = _compiled_side(model, batch, cache.capacity, scratch.slots)(
+    hidden, scratch_k, scratch_v = model.compile_ouro_side_loop(batch, cache.capacity, scratch.slots)(
         hidden, offsets, diverge, slot_ids, slot_mask, keys, values, scratch_k, scratch_v
     )
     for i, branch in enumerate(active):
@@ -349,50 +351,24 @@ def _advance_side(model, cache, scratch, branches, active) -> None:
         branch.depth += 1
 
 
-def _visible_slots(branches, branch, slots: int) -> list[bool]:
+def _side_path(branches, branch, slots: int) -> tuple[int, list[bool]]:
+    """Only attend to main KV before the oldest unpromoted ancestor."""
     visible = [False] * slots
+    start = branch.position
     current = branch
     while current is not None and current.side:
+        start = current.position
         if current.slot >= 0:
             visible[current.slot] = True
         current = branches.get(current.parent) if current.parent is not None else None
-    return visible
+    return start, visible
 
 
-def _compiled_primary(model, batch, capacity):
-    key = ("p", id(model), batch, capacity)
-    fn = _COMPILED.get(key)
-    if fn is None:
-        fn = model.compile_ouro_branch_loop(batch, capacity)
-        _COMPILED[key] = fn
-    return fn
-
-
-def _compiled_draft(model, batch, capacity, prefix_mode):
-    key = ("d", id(model), batch, capacity, prefix_mode)
-    fn = _COMPILED.get(key)
-    if fn is None:
-        fn = model.compile_ouro_draft_loop(batch, capacity, prefix_mode)
-        _COMPILED[key] = fn
-    return fn
-
-
-def _compiled_side(model, batch, capacity, slots):
-    key = ("s", id(model), batch, capacity, slots)
-    fn = _COMPILED.get(key)
-    if fn is None:
-        fn = model.compile_ouro_side_loop(batch, capacity, slots)
-        _COMPILED[key] = fn
-    return fn
-
-
-def _commit_branch(cache, scratch, branches, branch) -> None:
-    if branch.position != cache.offset:
+def _commit_branch(cache, branch) -> None:
+    if branch.side or branch.position != cache.offset:
         raise RuntimeError("committed branch is not at the cache frontier")
     if not all(branch.ready):
         raise RuntimeError("committed branch is missing loop KV")
-    if branch.side:
-        _promote(cache, scratch, branches, branch)
     cache.advance(1)
 
 
@@ -408,9 +384,10 @@ def _promote(cache, scratch, branches, branch) -> None:
     scratch.release(branch.slot)
     branch.slot = -1
     branch.side = False
-    for child_id in (branch.child1, branch.child2):
-        if child_id is not None and branches[child_id].alive:
-            _promote(cache, scratch, branches, branches[child_id])
+    # A secondary candidate and the primary child own the same logical
+    # position. Moving both into main KV would overwrite one with the other.
+    if branch.child1 is not None:
+        _promote(cache, scratch, branches, branches[branch.child1])
 
 
 def _drop_subtree(branches, scratch, root) -> None:
@@ -438,37 +415,34 @@ def _greedy(model: LoopModel, hidden: mx.array) -> int:
     return int(token.item())
 
 
-def _draft_readout(model: LoopModel, hidden: mx.array) -> tuple[int, float, float]:
-    token, prob, margin = _compiled_draft_readout(model)(hidden)
-    mx.eval(token, prob, margin)
-    return int(token.item()), float(prob.item()), float(margin.item())
+def _draft_readout(model: LoopModel, hidden: mx.array, verifier: mx.array | None, gated: bool):
+    if verifier is not None:
+        hidden = mx.concatenate([hidden, verifier], axis=0)
+    outputs = _compiled_draft_readout(model, hidden.shape[0], gated)(hidden)
+    mx.eval(outputs)
+    tokens = outputs[0].tolist()
+    prob, margin = (float(outputs[1].item()), float(outputs[2].item())) if gated else (0.0, 0.0)
+    return tokens[0], prob, margin, tokens[1] if verifier is not None else None
 
 
 def _compiled_token(model):
-    key = ("tok", id(model))
-    fn = _COMPILED.get(key)
-    if fn is None:
-        def read(hidden):
-            return mx.argmax(model.lm_head(hidden)[0, -1])
-        fn = mx.compile(read)
-        _COMPILED[key] = fn
-    return fn
+    def read(model, hidden):
+        return mx.argmax(model.lm_head(hidden)[0, -1])
+
+    return model.compiled_step(("token",), read)
 
 
-def _compiled_draft_readout(model):
-    key = ("draft", id(model))
-    fn = _COMPILED.get(key)
-    if fn is None:
-        def read(hidden):
-            logits = model.lm_head(hidden)[0, -1].astype(mx.float32)
-            token = mx.argmax(logits)
-            shifted = logits - mx.max(logits)
-            weights = mx.exp(shifted)
-            probs = weights / mx.sum(weights)
-            top1 = probs[token]
-            masked = mx.where(mx.arange(logits.shape[0]) == token, mx.array(-1e9, dtype=mx.float32), logits)
-            top2 = probs[mx.argmax(masked)]
-            return token, top1, top1 - top2
-        fn = mx.compile(read)
-        _COMPILED[key] = fn
-    return fn
+def _compiled_draft_readout(model, batch, gated):
+    def read(model, hidden):
+        scores = model.lm_head(hidden)[:, -1]
+        tokens = mx.argmax(scores, axis=-1)
+        if not gated:
+            return (tokens,)
+        logits = scores[0].astype(mx.float32)
+        peak = mx.max(logits)
+        top1 = mx.reciprocal(mx.sum(mx.exp(logits - peak)))
+        masked = mx.where(mx.arange(logits.shape[0]) == tokens[0], -mx.inf, logits)
+        top2 = mx.exp(mx.max(masked) - peak) * top1
+        return tokens, top1, top1 - top2
+
+    return model.compiled_step(("draft_readout", batch, gated), read)

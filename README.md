@@ -4,17 +4,26 @@
 
 **A loop-native inference engine for looped transformers on Apple silicon**
 
-Weights are reused across loops, the KV cache is managed per loop, and depth-1 self-speculative decoding (LoopSpec) produces exactly the same greedy tokens as full-depth decode.
+LoopEngine reuses weights across loops and manages a separate KV cache for each loop. Optional depth-1 self-speculative decoding (LoopSpec) verifies each draft at full depth before committing a token.
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Apple silicon](https://img.shields.io/badge/Apple%20silicon-MLX%20%2F%20Metal-000000?logo=apple&logoColor=white)](pyproject.toml)
 [![MLX](https://img.shields.io/badge/MLX-%E2%89%A5%200.30-6E56CF)](pyproject.toml)
 [![Lossless greedy](https://img.shields.io/badge/greedy%20decode-lossless-047857)](docs/loopspec_r4.md)
-[![Tests](https://img.shields.io/badge/tests-13%20passed%20(Round%204)-2EA44F)](tests/test_engine.py)
+[![Tests](https://img.shields.io/badge/tests-pytest-2EA44F)](tests/)
 
 </div>
 
-## Benchmark highlights
+## Choosing a runtime mode
+
+- **Start with full-cache greedy decoding.** It is the default and the reference for verifying speculative output.
+- **Reduce KV memory** with `--cache kv_int8`. The persistent buffers hold int8 vectors and float32 scales. Quantization can change the output.
+- **Reuse prompts** with `loopengine serve --model tiny --reuse-prefix`. An exact hit reuses the final prediction as well as KV. Partial hits process the remaining suffix.
+- **Try speculation** with `--speculate` for greedy Ouro with a full cache and at least two loops. Measure it on your hardware. The cost of rejected drafts can outweigh the benefit.
+
+See the [runtime measurements and reproduction commands](docs/runtime_optimization.md) for same-machine comparisons with [the previous version](https://github.com/txy-ucas/LoopEngine/tree/pre-optimization-2c04ea3).
+
+## Historical Round 4 benchmark highlights
 
 On `data/edge_suite.json` (batch = 1, greedy), Round 4 LoopEngine with depth-1 LoopSpec and the margin gate reaches **94.5 tok/s** on short chat, **90.6 tok/s** on GSM8K, and **107.4 tok/s** on long prefill. The mlx-lm baseline recorded earlier on the same suite is **71.2**, **67.9**, and **69.5 tok/s**. Every speculative output matched the compiled greedy baseline token for token.
 
@@ -59,12 +68,18 @@ Before speculation, the on-device baseline brought LoopEngine level with mlx-lm:
 
 ## How it works
 
+This diagram shows greedy generation with optional prefix reuse and host speculation. The margin gate is disabled by default. Enable it with `--speculate --spec-margin <threshold>`.
+
 ```mermaid
 flowchart LR
     P["Prompt"] --> R{"Radix prefix<br/>KV reuse"}
-    R -->|"suffix only"| PF["Chunked prefill<br/>per-loop KV planes"]
-    PF --> D["Depth-1 draft<br/>shallow loop"]
-    D --> G{"Margin gate<br/>top1 − top2 ≥ 0.02?"}
+    R -->|"missing suffix"| PF["Chunked prefill<br/>per-loop KV planes"]
+    R -->|"exact hit with logits"| T["Choose first token"]
+    PF --> T
+    T --> S{"Speculate?"}
+    S -->|"no"| B["Full-depth decode"]
+    S -->|"yes"| D["Depth-1 draft<br/>shallow loop"]
+    D --> G{"Pass optional<br/>confidence gates?"}
     G -->|"yes"| V["Full-depth greedy<br/>verification"]
     G -->|"no"| F["Finish token at<br/>full depth"]
     V --> C["Commit tokens identical<br/>to greedy baseline"]
@@ -74,19 +89,19 @@ flowchart LR
 
 - **Loop-native MLX engine.** A looped transformer applies the same stack several times per token. LoopEngine treats the loop as the execution unit: one set of weights stays in unified memory, and the cache policy is chosen separately for prefill and decode. 4-bit weights go through `quantized_matmul` without dequantizing the whole model.
 - **Per-plane KV cache.** Each loop plane is a 4D buffer that grows in steps of 256 tokens, matching mlx-lm. This removed the long-context decode collapse caused by slicing a single 5D buffer.
-- **Radix prefix KV reuse.** Repeated requests reuse prefix KV stored on the edges of a radix tree, and only the unmatched suffix is prefilled. On the shared-prefix scenario, median time to first token dropped from 0.066 s to 0.037 s.
-- **LoopSpec depth-1 self-speculation.** A shallow loop drafts the next token and full-depth greedy verification accepts or rejects it, so committed tokens are identical to full-depth greedy decode. Side-branch KV lives in scratch slots instead of a copy of the main cache.
-- **Bucketed `mx.compile`.** The compiled branch loop is bucketed by active batch 1/2/3/4. On the rewrite prompt, one compiled branch loop costs 4.08 ms at active batch 1 and 6.55 ms at active batch 4.
-- **Margin gate.** The draft token, its top-1 probability, and the top1−top2 margin come back in one `mx.eval`. If the margin is below 0.02, the next shallow branch is not started and the current token finishes its remaining loops. This lifted the rewrite prompt from 73.3 tok/s (host depth 1) to 89.2 tok/s.
+- **Radix prefix KV reuse.** Requests with matching cache settings share prefix KV stored on the edges of a radix tree. An exact match can skip the entire model prefill when the final logits fit in the cache budget.
+- **LoopSpec depth-1 self-speculation.** A shallow loop drafts the next token. Full-depth greedy verification accepts or rejects it. Alternative branches use scratch slots until verification.
+- **Bounded `mx.compile` cache.** Each model retains up to 32 recently used compiled functions, keyed by layout and decode settings. Request buffers are passed as inputs.
+- **Margin gate.** If the gap between the top two probabilities is below the requested threshold, the engine skips the next shallow branch and finishes the current token at full depth.
 
 ### Cache policies
 
 | Policy | Behavior |
 | --- | --- |
-| `full` | Keeps KV for every loop and every layer; the numerical baseline |
-| `decode_last` | Prefill writes every loop; decode reads and writes only the last loop. Cache drops to roughly 1/loops, and output is approximate rather than token-identical |
-| `ring` | The core keeps a fixed number of slots; later loops write modulo that count |
-| `kv_int8` | Symmetric int8 per token, reducing unified-memory bandwidth |
+| `full` | Keeps KV for every loop and every layer. Use this as the numerical reference |
+| `decode_last` | Prefill writes every loop. Decode keeps just the last loop's core KV. Outputs can change |
+| `ring` | Later loops wrap around a fixed number of core slots. Outputs can change when slots are shared |
+| `kv_int8` | Stores int8 keys and values with one float32 scale per vector. Attention temporarily restores the model dtype |
 
 ### Supported architectures
 
@@ -103,31 +118,32 @@ python3 -m pip install -e ".[dev]"
 loopengine doctor
 ```
 
-Train and run the built-in model:
+The trained tiny checkpoint is included. To try it, run
 
 ```bash
-loopengine train-tiny --steps 800
 loopengine generate --model tiny --prompt "Loop transformers reuse" --loops 4 --cache full
 ```
 
-Download and run Ouro 4-bit:
+To train a fresh model without overwriting the included weights, use `loopengine train-tiny --steps 800 --out results/tiny`, then pass `--model results/tiny`.
+
+To run Ouro 4-bit with and without speculative decoding, use
 
 ```bash
 loopengine pull ouro-1.4b-4bit
 loopengine generate --model ouro-1.4b-4bit --prompt "The looped transformer" --chat --max-tokens 64
-loopengine generate --model ouro-1.4b-4bit --prompt "What is 3+5?" --reuse-prefix
+loopengine generate --model ouro-1.4b-4bit --prompt "The looped transformer" --chat --max-tokens 64 --speculate
 ```
 
-Compare cache policies and loop depth:
+Compare cache policies and loop depth after one warmup per shape. Each row reports median timing across the requested repeats.
 
 ```bash
-loopengine bench --model tiny --max-tokens 24
+loopengine bench --model tiny --max-tokens 24 --repeat 3
 ```
 
 Local server, bound to `127.0.0.1` by default:
 
 ```bash
-loopengine serve --model tiny --port 8080
+loopengine serve --model tiny --port 8080 --reuse-prefix
 ```
 
 Open `http://127.0.0.1:8080`. Endpoints:
@@ -135,7 +151,17 @@ Open `http://127.0.0.1:8080`. Endpoints:
 - `POST /v1/completions`
 - `POST /v1/chat/completions`
 
-Requests may include `loops`, `cache_policy`, `halt`, and `halt_threshold`.
+Both routes accept `loops`, `cache_policy`, `ring_slots`, `halt`, `halt_threshold`, `prefill_chunk`, `reuse_prefix`, `temperature`, `top_p`, `seed`, `max_tokens`, `stop_on_eos`, `speculate`, `spec_prob`, `spec_margin`, and `spec_dynamic`. Requests override the server defaults. Set booleans as JSON booleans. The server serializes generation on one engine while health checks remain available.
+
+Send this request twice to the same process and check `loopengine.reused_tokens` in the second response.
+
+```bash
+curl -s http://127.0.0.1:8080/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"Loop transformers reuse","max_tokens":16,"reuse_prefix":true}'
+```
+
+`cache_bytes` counts live KV. `allocated_cache_bytes` also includes unused capacity. Both exclude model weights, the reusable prefix tree and temporary arrays. For the default unquantized greedy path and the int8 path, decode buffers grow as needed in blocks of up to 256 positions.
 
 ### Tests
 
@@ -143,7 +169,7 @@ Requests may include `loops`, `cache_policy`, `halt`, and `halt_threshold`.
 python3 -m pytest -q
 ```
 
-The tests cover cache reads and writes, int8 round trips, logits agreement with and without cache, compiled decode against eager decode, speculative and gated speculative decode against greedy decode, lower cache memory with `decode_last`, radix prefix reuse, and Huginn prefill/decode. `docs/loopspec_r4.md` records `pytest -q tests/test_engine.py` passing 13 tests.
+The tests cover dense and int8 KV growth, prefix splits and eviction, speculative verification, early exits, Huginn, the CLI and concurrent local API requests. Two integration tests require the Ouro 4-bit checkpoint and are skipped when it is absent.
 
 ### Reproducing benchmarks
 
@@ -162,7 +188,7 @@ python3 scripts/edge_bench.py --engine loopengine-spec --out /tmp/edge-spec.json
 python3 scripts/loopspec_r4_bench.py
 ```
 
-`scripts/edge_bench.py` also accepts `--engine llama.cpp` and `--profile`. Speculation is configured through `GenerateConfig` fields (`speculate`, `spec_margin`, `draft_prefix`, and others) in `src/loopengine/config.py`; the `loopengine` command line does not expose a speculation flag. The committed `scripts/loopspec_r4_bench.py` runs the margins 0.05 and 0.10; the margin 0.02 results are stored in `docs/loopspec_r4_gate.json`.
+`scripts/edge_bench.py` also accepts `--engine llama.cpp` and `--profile`. Both `generate` and `serve` accept `--speculate`, `--spec-margin`, `--spec-prob` and `--spec-dynamic`. The last three flags modify speculation when enabled. The Python `GenerateConfig` also exposes experimental options such as `draft_prefix`, `second_draft` and `device_spec`. The committed `scripts/loopspec_r4_bench.py` runs the margins 0.05 and 0.10; the margin 0.02 results are stored in `docs/loopspec_r4_gate.json`.
 
 ## Repository layout
 
@@ -179,6 +205,7 @@ docs/assets/       benchmark charts
 
 ## Benchmark reports
 
+- [Runtime and cache measurements](docs/runtime_optimization.md) on independent synthetic token sequences
 - [`docs/edge_baseline.md`](docs/edge_baseline.md): on-device baseline vs mlx-lm and llama.cpp, radix prefix reuse
 - [`docs/loopspec_bench.md`](docs/loopspec_bench.md): Round 1 LoopSpec decode
 - [`docs/loopspec_r2.md`](docs/loopspec_r2.md): Round 2 scratch-slot KV

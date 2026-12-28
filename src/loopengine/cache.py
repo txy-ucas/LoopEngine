@@ -70,14 +70,16 @@ class LoopKVCache:
             self.v_scale = [None] * n_planes
 
     def memory_bytes(self) -> int:
+        """Logical live KV size, excluding the unused part of each buffer."""
+        return self.offset * self.bytes_per_token
+
+    @property
+    def bytes_per_token(self) -> int:
+        vectors = 2 * self.n_planes * self.batch * self.n_kv_heads
         if self.policy == "kv_int8":
-            used = self.offset
-            planes = self.n_planes
-            elems = planes * self.batch * self.n_kv_heads * used * self.head_dim
-            scales = planes * self.batch * self.n_kv_heads * used
-            return elems * 2 + scales * 4 * 2
-        elems = self.n_planes * self.batch * self.n_kv_heads * self.offset * self.head_dim
-        return elems * 2 * int(self.dtype.size)
+            # One signed byte per element plus a float32 scale per vector.
+            return vectors * (self.head_dim + 4)
+        return vectors * self.head_dim * int(self.dtype.size)
 
     def allocated_bytes(self) -> int:
         total = 0
@@ -136,6 +138,23 @@ class LoopKVCache:
         self._ensure(self.max_seq)
         self._eval_storage()
 
+    def reserve(self, end: int) -> None:
+        """Grow on demand, preserving in-flight speculative positions as well as committed KV."""
+        if end > self.capacity:
+            self._ensure(end, preserve=self.capacity)
+            self._eval_storage()
+
+    def decode_step(self, compiled, token: mx.array, offset: mx.array) -> mx.array:
+        """Pass only this policy's storage through the compiled graph."""
+        if self.keys_q is None:
+            logits, self.keys, self.values = compiled(token, offset, self.keys, self.values)
+        else:
+            logits, self.keys_q, self.values_q, self.k_scale, self.v_scale = compiled(
+                token, offset, self.keys_q, self.values_q, self.k_scale, self.v_scale
+            )
+        self.advance(1)
+        return logits
+
     def _compact_to_last(self) -> None:
         """Drop non-final loop planes after prefill. Decode reads the last loop."""
         if self.family == "ouro":
@@ -189,8 +208,13 @@ class LoopKVCache:
         if src == dst:
             return
         end = offset + seq
-        k, v = self._read(src, end)
-        self._write(dst, k[:, :, offset:end, :], v[:, :, offset:end, :], offset)
+        # Early exit copies a freshly written span. Keep quantized values and
+        # their scales intact instead of dequantizing the entire prefix.
+        buffers = (self.keys, self.values) if self.keys_q is None else (
+            self.keys_q, self.values_q, self.k_scale, self.v_scale
+        )
+        for planes in buffers:
+            planes[dst][..., offset:end, :] = planes[src][..., offset:end, :]
 
     def advance(self, seq: int) -> None:
         self.offset += seq
@@ -199,11 +223,13 @@ class LoopKVCache:
         """Copy KV for token span [start, end) from every resident plane."""
         if self.compacted:
             raise RuntimeError("export prefix KV before decode_last compaction")
+        if not 0 <= start <= end <= self.offset:
+            raise ValueError("prefix span must be inside the live cache")
         keys, values = [], []
         for plane in range(self.n_planes):
-            k, v = self._read(plane, end)
-            keys.append(mx.contiguous(k[:, :, start:end, :]))
-            values.append(mx.contiguous(v[:, :, start:end, :]))
+            k, v = self._read(plane, end, start)
+            keys.append(mx.contiguous(k))
+            values.append(mx.contiguous(v))
         mx.eval(keys, values)
         return keys, values
 
@@ -219,25 +245,25 @@ class LoopKVCache:
         self.offset = length
         self._eval_storage()
 
-    def _ensure(self, end: int) -> None:
+    def _ensure(self, end: int, *, preserve: int | None = None) -> None:
         if end <= self.capacity:
             return
         new_cap = ((end + STEP - 1) // STEP) * STEP
-        if new_cap > self.max_seq:
-            new_cap = self.max_seq
+        new_cap = min(new_cap, self.max_seq)
         if new_cap < end:
             raise ValueError(f"sequence length {end} exceeds cache capacity {self.max_seq}")
         shape = (self.batch, self.n_kv_heads, new_cap, self.head_dim)
+        scale_shape = (*shape[:-1], 1)
+        live = self.offset if preserve is None else preserve
         for plane in range(self.n_planes):
-            self.keys[plane] = _grow(self.keys[plane], shape, self.dtype, self.offset)
-            self.values[plane] = _grow(self.values[plane], shape, self.dtype, self.offset)
-            if self.keys_q is not None:
-                qshape = shape
-                sshape = (self.batch, self.n_kv_heads, new_cap, 1)
-                self.keys_q[plane] = _grow(self.keys_q[plane], qshape, mx.int8, self.offset)
-                self.values_q[plane] = _grow(self.values_q[plane], qshape, mx.int8, self.offset)
-                self.k_scale[plane] = _grow(self.k_scale[plane], sshape, mx.float32, self.offset, fill=1)
-                self.v_scale[plane] = _grow(self.v_scale[plane], sshape, mx.float32, self.offset, fill=1)
+            if self.keys_q is None:
+                self.keys[plane] = _grow(self.keys[plane], shape, self.dtype, live)
+                self.values[plane] = _grow(self.values[plane], shape, self.dtype, live)
+            else:
+                self.keys_q[plane] = _grow(self.keys_q[plane], shape, mx.int8, live)
+                self.values_q[plane] = _grow(self.values_q[plane], shape, mx.int8, live)
+                self.k_scale[plane] = _grow(self.k_scale[plane], scale_shape, mx.float32, live)
+                self.v_scale[plane] = _grow(self.v_scale[plane], scale_shape, mx.float32, live)
         self.capacity = new_cap
 
     def _write(self, plane: int, k: mx.array, v: mx.array, offset: int) -> None:
@@ -250,18 +276,19 @@ class LoopKVCache:
             self.values_q[plane][..., offset:end, :] = vq
             self.k_scale[plane][..., offset:end, :] = ks
             self.v_scale[plane][..., offset:end, :] = vs
+            return
         self.keys[plane][..., offset:end, :] = k.astype(self.dtype)
         self.values[plane][..., offset:end, :] = v.astype(self.dtype)
 
-    def _read(self, plane: int, end: int) -> tuple[mx.array, mx.array]:
-        if end <= 0 or self.keys[plane] is None:
+    def _read(self, plane: int, end: int, start: int = 0) -> tuple[mx.array, mx.array]:
+        if end <= start or self.capacity == 0:
             empty = mx.zeros((self.batch, self.n_kv_heads, 0, self.head_dim), dtype=self.dtype)
             return empty, empty
         if self.policy == "kv_int8":
-            k = self.keys_q[plane][:, :, :end, :].astype(mx.float32) * self.k_scale[plane][:, :, :end, :]
-            v = self.values_q[plane][:, :, :end, :].astype(mx.float32) * self.v_scale[plane][:, :, :end, :]
+            k = self.keys_q[plane][:, :, start:end, :].astype(mx.float32) * self.k_scale[plane][:, :, start:end, :]
+            v = self.values_q[plane][:, :, start:end, :].astype(mx.float32) * self.v_scale[plane][:, :, start:end, :]
             return k.astype(self.dtype), v.astype(self.dtype)
-        return self.keys[plane][:, :, :end, :], self.values[plane][:, :, :end, :]
+        return self.keys[plane][:, :, start:end, :], self.values[plane][:, :, start:end, :]
 
     def _eval_storage(self) -> None:
         arrays = []
@@ -276,8 +303,8 @@ class LoopKVCache:
             mx.eval(arrays)
 
 
-def _grow(buf: mx.array | None, shape: tuple[int, ...], dtype: mx.Dtype, live: int, fill: float = 0) -> mx.array:
-    fresh = mx.zeros(shape, dtype=dtype) if fill == 0 else mx.ones(shape, dtype=dtype) * fill
+def _grow(buf: mx.array | None, shape: tuple[int, ...], dtype: mx.Dtype, live: int) -> mx.array:
+    fresh = mx.zeros(shape, dtype=dtype)
     if buf is None or live <= 0:
         return fresh
     fresh[..., :live, :] = buf[..., :live, :]
@@ -290,6 +317,21 @@ def _quantize_kv(x: mx.array) -> tuple[mx.array, mx.array]:
     scale = mx.maximum(scale, 1e-8)
     q = mx.clip(mx.round(xf / scale), -127, 127).astype(mx.int8)
     return q, scale
+
+
+def update_decode_plane(plane, data: mx.array, start: mx.array):
+    """Functional update for a dense plane or an (int8 data, float32 scale) pair.
+
+    Return the persistent state and the temporary attention input separately.
+    """
+    if isinstance(plane, tuple):
+        q, scales = plane
+        q_data, scale = _quantize_kv(data)
+        q = mx.slice_update(q, q_data, start_indices=start, axes=(2,))
+        scales = mx.slice_update(scales, scale, start_indices=start, axes=(2,))
+        return (q, scales), (q.astype(mx.float32) * scales).astype(data.dtype)
+    plane = mx.slice_update(plane, data.astype(plane.dtype), start_indices=start, axes=(2,))
+    return plane, plane
 
 
 def plan_planes(

@@ -31,21 +31,25 @@ class Linear:
     def __call__(self, x: mx.array) -> mx.array:
         if self.quantized:
             xd = x.astype(self.scales.dtype)
-            y = mx.quantized_matmul(
-                xd,
-                self.weight,
-                self.scales,
-                self.quant_biases,
-                transpose=True,
-                group_size=self.group_size,
-                bits=self.bits,
-            )
+            # Wide single-token batches may use a different reduction order
+            # from greedy matvec on Metal. Keep each speculative row on the
+            # narrow path. Do not split multi-token prefill or dense weights.
+            if xd.ndim == 3 and xd.shape[1] == 1 and xd.shape[0] > 2:
+                y = mx.concatenate([self._qmm(xd[i : i + 2]) for i in range(0, xd.shape[0], 2)])
+            else:
+                y = self._qmm(xd)
             y = y.astype(x.dtype)
         else:
             y = x @ self.weight.T
         if self.bias is not None:
             y = y + self.bias.astype(y.dtype)
         return y
+
+    def _qmm(self, x: mx.array) -> mx.array:
+        return mx.quantized_matmul(
+            x, self.weight, self.scales, self.quant_biases,
+            transpose=True, group_size=self.group_size, bits=self.bits,
+        )
 
 
 @dataclass

@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import json
 import math
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from weakref import proxy
 
 import mlx.core as mx
 
-from loopengine.cache import LoopKVCache, plan_planes
+from loopengine.cache import LoopKVCache, plan_planes, update_decode_plane
 from loopengine.halt import gate_should_exit, latent_should_exit
 from loopengine.ops import Embedding, Linear, attention, rms_norm, swiglu
 from loopengine.weights import load_weight_map, take_embedding, take_linear, take_norm
+
+# Bound the number of prompt shapes retained by long-lived servers.
+MAX_COMPILED_STEPS = 32
 
 
 @dataclass
@@ -64,6 +70,25 @@ class LoopModel:
     final_norm: mx.array | None = None
     exit_gate: Linear | None = None
     dtype: mx.Dtype = mx.float32
+    _compiled: OrderedDict[tuple, Callable] = field(
+        default_factory=OrderedDict, init=False, repr=False, compare=False
+    )
+
+    def compiled_step(self, key: tuple, step: Callable) -> Callable:
+        """Reuse a graph without capturing request buffers or keeping the model alive."""
+        if key in self._compiled:
+            self._compiled.move_to_end(key)
+            return self._compiled[key]
+        model = proxy(self)
+
+        def run(*args):
+            return step(model, *args)
+
+        fn = mx.compile(run)
+        self._compiled[key] = fn
+        if len(self._compiled) > MAX_COMPILED_STEPS:
+            self._compiled.popitem(last=False)
+        return fn
 
     @property
     def hidden(self) -> int:
@@ -117,7 +142,7 @@ class LoopModel:
         logits, _ = self.forward(ids, cache, loops=loops, halt="off")
         return logits
 
-    def compile_ouro_decode(self, cache: LoopKVCache, loops: int):
+    def compile_ouro_decode(self, cache: LoopKVCache, loops: int, *, grow: bool = False):
         """Return a compiled single-token Ouro step.
 
         Cache buffers are explicit inputs and outputs. mx.compile rejects the
@@ -126,40 +151,47 @@ class LoopModel:
         """
         if self.family != "ouro":
             raise ValueError("compiled decode is implemented for Ouro")
-        if cache.policy == "kv_int8":
-            raise ValueError("compiled decode keeps the eager path for kv_int8")
-        cache.allocate_fixed()
-        model = self
+        quantized = cache.policy == "kv_int8"
+        if grow:
+            cache.reserve(cache.offset + 1)
+        else:
+            cache.allocate_fixed()
         capacity = cache.capacity
-        n_planes = cache.n_planes
+        # Only the logical-to-physical mapping is static. Capturing cache
+        # itself here would retain the last request's entire KV allocation.
+        planes = tuple(cache.plane_for(i) for i in range(loops * self.n_layers))
 
-        def step(token, offset, keys, values):
+        def step(model, token, offset, keys, values, *scales):
+            if quantized:
+                keys = list(zip(keys, scales[0], strict=True))
+                values = list(zip(values, scales[1], strict=True))
             logits, keys, values = model._decode_ouro_compiled(
-                token, offset, keys, values, cache, loops, capacity
+                token, offset, keys, values, planes, loops, capacity
             )
+            if quantized:
+                kq, ks = zip(*keys, strict=True)
+                vq, vs = zip(*values, strict=True)
+                return logits, list(kq), list(vq), list(ks), list(vs)
             return logits, keys, values
 
-        return mx.compile(step)
+        return self.compiled_step(("decode", loops, capacity, planes, quantized), step)
 
-    def _decode_ouro_compiled(self, token, offset, keys, values, cache, loops, capacity):
+    def _decode_ouro_compiled(self, token, offset, keys, values, planes, loops, capacity):
         cfg = self.config
         eps = float(cfg.get("rms_norm_eps", 1e-6))
         theta = float(cfg.get("rope_theta", 10000.0))
         h = self.embed(token).astype(self.dtype)
         n_layers = len(self.layers)
-        last_loop = loops - 1
         keys = list(keys)
         values = list(values)
+        mask = mx.arange(capacity) <= offset
         for step in range(loops):
-            commit = True
-            if cache.policy == "decode_last" and cache.phase == "decode" and step != last_loop:
-                commit = False
             for layer_i, layer in enumerate(self.layers):
                 logical = step * n_layers + layer_i
-                plane = cache.plane_for(logical)
+                plane = planes[logical]
                 h, keys[plane], values[plane] = _ouro_block_compiled(
-                    h, layer, keys[plane], values[plane], offset, capacity,
-                    theta, eps, self.n_heads, self.n_kv_heads, self.head_dim, commit,
+                    h, layer, keys[plane], values[plane], offset, mask,
+                    theta, eps, self.n_heads, self.n_kv_heads, self.head_dim,
                 )
             h = rms_norm(h, self.final_norm, eps)
         logits = self.lm_head(h)
@@ -169,15 +201,13 @@ class LoopModel:
         """Compile one loop for side branches that read main KV plus scratch slots."""
         if self.family != "ouro":
             raise ValueError("side-branch loop is implemented for Ouro")
-        model = self
-
-        def step(hidden, offsets, diverge, slot_ids, slot_mask, keys, values, scratch_k, scratch_v):
+        def step(model, hidden, offsets, diverge, slot_ids, slot_mask, keys, values, scratch_k, scratch_v):
             return model._side_loop(
                 hidden, offsets, diverge, slot_ids, slot_mask,
                 keys, values, scratch_k, scratch_v, batch, capacity, slots,
             )
 
-        return mx.compile(step)
+        return self.compiled_step(("side", batch, capacity, slots), step)
 
     def _side_loop(
         self, hidden, offsets, diverge, slot_ids, slot_mask,
@@ -238,12 +268,10 @@ class LoopModel:
         """Compile one shared-weight loop for a fixed number of speculative branches."""
         if self.family != "ouro":
             raise ValueError("batched loop advance is implemented for Ouro")
-        model = self
-
-        def step(hidden, offsets, keys, values):
+        def step(model, hidden, offsets, keys, values):
             return model._branch_loop(hidden, offsets, keys, values, batch, capacity)
 
-        return mx.compile(step)
+        return self.compiled_step(("branch", batch, capacity), step)
 
     def compile_ouro_draft_loop(self, batch: int, capacity: int, prefix_mode: str):
         """Compile the shallow draft loop.
@@ -253,15 +281,13 @@ class LoopModel:
         """
         if prefix_mode not in ("mature_v", "deep_kv"):
             raise ValueError(f"unknown draft prefix mode {prefix_mode!r}")
-        model = self
-
-        def step(hidden, offsets, committed, keys, values, mature_keys, mature_values):
+        def step(model, hidden, offsets, committed, keys, values, mature_keys, mature_values):
             return model._draft_loop(
                 hidden, offsets, committed, keys, values, mature_keys, mature_values,
                 batch, capacity, prefix_mode,
             )
 
-        return mx.compile(step)
+        return self.compiled_step(("draft", batch, capacity, prefix_mode), step)
 
     def _draft_loop(
         self, hidden, offsets, committed, keys, values, mature_keys, mature_values,
@@ -338,20 +364,19 @@ class LoopModel:
             v = layer.v_proj(x).reshape(batch, 1, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
             q = rope(q, self.head_dim, theta, offsets, False)
             k = rope(k, self.head_dim, theta, offsets, False)
-            layer_keys = []
-            layer_values = []
+            # Each branch already has a contiguous KV plane. Join only the
+            # single-token attention results, not the entire cache capacity.
+            parts = []
             for b in range(batch):
                 slot = b * n_layers + layer_i
                 start = offsets[b : b + 1]
                 keys[slot] = mx.slice_update(keys[slot], k[b : b + 1].astype(keys[slot].dtype), start_indices=start, axes=(2,))
                 values[slot] = mx.slice_update(values[slot], v[b : b + 1].astype(values[slot].dtype), start_indices=start, axes=(2,))
-                layer_keys.append(keys[slot])
-                layer_values.append(values[slot])
-            key = mx.concatenate(layer_keys, axis=0)
-            value = mx.concatenate(layer_values, axis=0)
-            out = mx.fast.scaled_dot_product_attention(
-                q, key, value, scale=self.head_dim**-0.5, mask=mask
-            )
+                parts.append(mx.fast.scaled_dot_product_attention(
+                    q[b : b + 1], keys[slot], values[slot],
+                    scale=self.head_dim**-0.5, mask=mask[b : b + 1],
+                ))
+            out = mx.concatenate(parts, axis=0) if batch > 1 else parts[0]
             out = out.transpose(0, 2, 1, 3).reshape(batch, 1, self.n_heads * self.head_dim)
             x = layer.o_proj(out)
             x = rms_norm(x, layer.n2, eps)
@@ -386,7 +411,6 @@ class LoopModel:
         offset = mx.array(positions, dtype=mx.int32)
         written: list[list[tuple[mx.array, mx.array]]] = [[] for _ in range(batch)]
         h = hidden
-        n_layers = len(self.layers)
         for layer_i, layer in enumerate(self.layers):
             residual = h
             x = rms_norm(h, layer.n1, eps)
@@ -436,6 +460,18 @@ class LoopModel:
         halt: str = "off",
         halt_threshold: float = 1.0,
     ) -> tuple[mx.array, StepStats]:
+        h, stats = self.forward_hidden(ids, cache, loops, halt, halt_threshold)
+        return self.lm_head(h), stats
+
+    def forward_hidden(
+        self,
+        ids: mx.array,
+        cache: LoopKVCache,
+        loops: int,
+        halt: str = "off",
+        halt_threshold: float = 1.0,
+    ) -> tuple[mx.array, StepStats]:
+        """Advance KV without projecting a vocabulary distribution at every position."""
         if self.family == "huginn":
             return self._forward_huginn(ids, cache, loops, halt, halt_threshold)
         return self._forward_ouro(ids, cache, loops, halt, halt_threshold)
@@ -452,21 +488,16 @@ class LoopModel:
         n_layers = len(self.layers)
         last_loop = loops - 1
         for step in range(loops):
-            commit = True
-            if cache.policy == "decode_last" and cache.phase == "decode" and step != last_loop:
-                commit = False
             for layer_i, layer in enumerate(self.layers):
                 logical = step * n_layers + layer_i
                 h = _ouro_block(
                     h, layer, cache, logical, offset, theta, eps,
-                    self.n_heads, self.n_kv_heads, self.head_dim, commit,
+                    self.n_heads, self.n_kv_heads, self.head_dim, True,
                 )
             h = rms_norm(h, self.final_norm, eps)
             stats.loops_ran = step + 1
-            if self.exit_gate is not None:
-                gate_logits.append(self.exit_gate(h))
-            if halt == "gate" and self.exit_gate is not None and step < last_loop:
-                mx.eval(h, gate_logits[-1])
+            if halt == "gate" and self.exit_gate is not None and step < last_loop and halt_threshold < 1:
+                gate_logits.append(self.exit_gate(h[:, -1:]))
                 if gate_should_exit(gate_logits, halt_threshold):
                     stats.halted = True
                     self._fill_skipped(cache, step, last_loop, n_layers, offset, seq, family="ouro")
@@ -477,8 +508,7 @@ class LoopModel:
                     self._fill_skipped(cache, step, last_loop, n_layers, offset, seq, family="ouro")
                 break
         cache.advance(seq)
-        logits = self.lm_head(h)
-        return logits, stats
+        return h, stats
 
     def _forward_huginn(self, ids, cache, loops, halt, halt_threshold):
         cfg = self.config
@@ -503,22 +533,20 @@ class LoopModel:
         for step in range(loops):
             state = rms_norm(state, self.core[-1].n4, eps)
             state = self.adapter(_concat_last(state, embeds))
-            commit = True
-            if cache.policy == "decode_last" and cache.phase == "decode" and step != last_loop:
-                commit = False
             for j, layer in enumerate(self.core):
                 logical = prelude_n + step * core_n + j
                 state = _huginn_block(
                     state, layer, cache, logical, offset, theta, eps,
-                    self.n_heads, self.n_kv_heads, self.head_dim, commit,
+                    self.n_heads, self.n_kv_heads, self.head_dim, True,
                 )
             stats.loops_ran = step + 1
-            if halt == "latent" and step < last_loop:
-                mx.eval(state, prev)
-                if latent_should_exit(state, prev, halt_threshold):
-                    stats.halted = True
-                    self._fill_skipped_huginn(cache, step, last_loop, prelude_n, core_n, offset, seq)
-                    break
+            if step < last_loop and (
+                (halt == "fixed" and step + 1 >= halt_threshold)
+                or (halt == "latent" and latent_should_exit(state, prev, halt_threshold))
+            ):
+                stats.halted = True
+                self._fill_skipped_huginn(cache, step, last_loop, prelude_n, core_n, offset, seq)
+                break
             prev = state
         h = rms_norm(state, self.final_norm, eps)
         for i, layer in enumerate(self.coda):
@@ -530,8 +558,7 @@ class LoopModel:
             )
         h = rms_norm(h, self.final_norm, eps)
         cache.advance(seq)
-        logits = self.lm_head(h)
-        return logits, stats
+        return h, stats
 
     def _fill_skipped(self, cache, exited, last_loop, n_layers, offset, seq, family):
         if cache.policy == "decode_last" and cache.phase == "decode":
@@ -541,7 +568,7 @@ class LoopModel:
                 cache.copy_plane(exited * n_layers + layer_i, step * n_layers + layer_i, offset, seq)
 
     def _fill_skipped_huginn(self, cache, exited, last_loop, prelude_n, core_n, offset, seq):
-        if cache.policy in ("decode_last", "ring") and cache.phase == "decode":
+        if cache.policy == "decode_last" and cache.phase == "decode":
             return
         for step in range(exited + 1, last_loop + 1):
             for j in range(core_n):
@@ -569,7 +596,7 @@ def _init_state(embeds: mx.array, std: float, scale: float) -> mx.array:
     return (noise * scale).astype(embeds.dtype)
 
 
-def _ouro_block_compiled(h, layer, key, value, offset, capacity, theta, eps, n_heads, n_kv, head_dim, commit):
+def _ouro_block_compiled(h, layer, key, value, offset, mask, theta, eps, n_heads, n_kv, head_dim):
     from loopengine.ops import rope
 
     residual = h
@@ -584,14 +611,10 @@ def _ouro_block_compiled(h, layer, key, value, offset, capacity, theta, eps, n_h
     q = rope(q, head_dim, theta, offset, False)
     k = rope(k, head_dim, theta, offset, False)
     start = offset.reshape(1) if offset.ndim == 0 else offset
-    written_k = mx.slice_update(key, k.astype(key.dtype), start_indices=start, axes=(2,))
-    written_v = mx.slice_update(value, v.astype(value.dtype), start_indices=start, axes=(2,))
-    if commit:
-        key, value = written_k, written_v
-        attn_k, attn_v = key, value
-    else:
-        attn_k, attn_v = written_k, written_v
-    mask = mx.arange(capacity) <= offset
+    # A shared plane can overwrite the same offset each loop: only the
+    # prefix before this position and the current loop's KV are visible.
+    key, attn_k = update_decode_plane(key, k, start)
+    value, attn_v = update_decode_plane(value, v, start)
     out = mx.fast.scaled_dot_product_attention(
         q, attn_k, attn_v, scale=head_dim**-0.5, mask=mask
     )

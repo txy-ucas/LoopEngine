@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
 from urllib.parse import urlparse
 
 from loopengine.config import GenerateConfig
@@ -71,92 +73,138 @@ PAGE = """<!DOCTYPE html>
 """
 
 
-def serve(engine: Engine, host: str = "127.0.0.1", port: int = 8080) -> None:
+# The HTTP API exposes the same runtime controls as "generate". Experimental
+# device and side-branch options remain Python-only.
+_REQUEST_FIELDS = (
+    "max_tokens",
+    "loops",
+    "cache_policy",
+    "ring_slots",
+    "halt",
+    "halt_threshold",
+    "temperature",
+    "top_p",
+    "seed",
+    "prefill_chunk",
+    "stop_on_eos",
+    "reuse_prefix",
+    "speculate",
+    "spec_margin",
+    "spec_prob",
+    "spec_dynamic",
+)
+
+
+def create_server(
+    engine: Engine,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    defaults: GenerateConfig | None = None,
+) -> ThreadingHTTPServer:
+    defaults = defaults or GenerateConfig()
+    defaults.validate()
+    generation_lock = Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args) -> None:
             print("[loopengine]", fmt % args)
 
-        def _send(self, code: int, body: bytes, content_type: str) -> None:
+        def _send(self, code: int, body: bytes, content_type: str = "application/json") -> None:
             self.send_response(code)
             self.send_header("content-type", content_type)
             self.send_header("content-length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             path = urlparse(self.path).path
             if path in ("/", "/index.html"):
                 self._send(200, PAGE.encode(), "text/html; charset=utf-8")
                 return
             if path == "/health":
-                self._send(200, b'{"ok":true}', "application/json")
+                self._send(200, b'{"ok":true}')
                 return
             if path == "/v1/models":
                 payload = {"data": [{"id": engine.model.family, "object": "model"}]}
-                self._send(200, json.dumps(payload).encode(), "application/json")
+                self._send(200, json.dumps(payload).encode())
                 return
-            self._send(404, b'{"error":"not found"}', "application/json")
+            self._send(404, b'{"error":"not found"}')
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             path = urlparse(self.path).path
-            length = int(self.headers.get("content-length", "0"))
+            if path not in ("/v1/completions", "/v1/chat/completions"):
+                self._send(404, b'{"error":"not found"}')
+                return
+            try:
+                length = int(self.headers.get("content-length", "0"))
+                if length < 0:
+                    raise ValueError
+            except ValueError:
+                self._send(400, b'{"error":"invalid content length"}')
+                return
             if length > 1_000_000:
-                self._send(413, b'{"error":"request too large"}', "application/json")
+                self._send(413, b'{"error":"request too large"}')
                 return
             try:
                 payload = json.loads(self.rfile.read(length) or b"{}")
-            except json.JSONDecodeError:
-                self._send(400, b'{"error":"invalid json"}', "application/json")
+            except (ValueError, RecursionError):
+                self._send(400, b'{"error":"invalid json"}')
                 return
-            if path not in ("/v1/completions", "/v1/chat/completions"):
-                self._send(404, b'{"error":"not found"}', "application/json")
-                return
+            chat = path == "/v1/chat/completions"
             try:
-                prompt = _prompt_from(payload, chat=path.endswith("chat/completions"))
-                cfg = GenerateConfig(
-                    max_tokens=int(payload.get("max_tokens", 64)),
-                    loops=payload.get("loops"),
-                    cache_policy=str(payload.get("cache_policy", "full")),
-                    halt=str(payload.get("halt", "off")),
-                    halt_threshold=float(payload.get("halt_threshold", 1.0)),
-                    temperature=float(payload.get("temperature", 0.0)),
-                    seed=int(payload.get("seed", 0)),
-                )
-                result = engine.generate(prompt, cfg, chat=path.endswith("chat/completions"))
-            except Exception as exc:  # surfaced to the local client
-                self._send(400, json.dumps({"error": str(exc)}).encode(), "application/json")
+                if not isinstance(payload, dict):
+                    raise TypeError("request must be a JSON object")
+                prompt = _prompt_from(payload, chat)
+                cfg = replace(defaults, **{k: payload[k] for k in _REQUEST_FIELDS if k in payload})
+                cfg.validate()
+                # The generator shares one model, prefix tree and MLX random
+                # state. Keep health and request parsing independent of it.
+                with generation_lock:
+                    result = engine.generate(prompt, cfg, chat=chat)
+            except (ValueError, TypeError, OverflowError) as exc:
+                self._send(400, json.dumps({"error": str(exc)}).encode())
                 return
-            if path.endswith("chat/completions"):
-                body = {
-                    "id": "loopengine",
-                    "object": "chat.completion",
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": result.text}}],
-                    "usage": {
-                        "prompt_tokens": result.prompt_tokens,
-                        "completion_tokens": result.generated_tokens,
-                    },
-                }
-            else:
-                body = {
-                    "id": "loopengine",
-                    "object": "text_completion",
-                    "choices": [{"index": 0, "text": result.text}],
-                    "usage": {
-                        "prompt_tokens": result.prompt_tokens,
-                        "completion_tokens": result.generated_tokens,
-                    },
-                    "loopengine": {
-                        "prefill_s": result.prefill_s,
-                        "decode_tok_s": result.decode_tok_s,
-                        "cache_bytes": result.cache_bytes,
-                        "mean_loops": result.mean_loops,
-                    },
-                }
-            self._send(200, json.dumps(body).encode(), "application/json")
+            except RuntimeError as exc:
+                self.log_error("Generation failed: %s", exc)
+                self._send(500, b'{"error":"generation failed"}')
+                return
+            choice = (
+                {"message": {"role": "assistant", "content": result.text}} if chat else {"text": result.text}
+            )
+            body = {
+                "id": "loopengine",
+                "object": "chat.completion" if chat else "text_completion",
+                "choices": [{"index": 0, **choice}],
+                "usage": {
+                    "prompt_tokens": result.prompt_tokens,
+                    "completion_tokens": result.generated_tokens,
+                    "total_tokens": result.prompt_tokens + result.generated_tokens,
+                },
+                "loopengine": {
+                    "prefill_s": result.prefill_s,
+                    "decode_tok_s": result.decode_tok_s,
+                    "cache_policy": result.cache_policy,
+                    "cache_bytes": result.cache_bytes,
+                    "allocated_cache_bytes": result.allocated_cache_bytes,
+                    "reused_tokens": result.reused_tokens,
+                    "mean_loops": result.mean_loops,
+                    **result.extras,
+                },
+            }
+            self._send(200, json.dumps(body).encode())
 
-    httpd = ThreadingHTTPServer((host, port), Handler)
-    print(f"LoopEngine listening on http://{host}:{port}")
-    httpd.serve_forever()
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def serve(
+    engine: Engine,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    defaults: GenerateConfig | None = None,
+) -> None:
+    with create_server(engine, host, port, defaults) as httpd:
+        print(f"LoopEngine listening on http://{host}:{httpd.server_port}")
+        httpd.serve_forever()
 
 
 def _prompt_from(payload: dict, chat: bool) -> str:
@@ -166,10 +214,12 @@ def _prompt_from(payload: dict, chat: bool) -> str:
             raise ValueError("prompt must be a non-empty string")
         return prompt
     messages = payload.get("messages") or []
-    if not messages:
+    if not isinstance(messages, list) or not messages:
         raise ValueError("messages must be a non-empty list")
     parts = []
     for message in messages:
+        if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+            raise TypeError("each message must contain text content")
         role = message.get("role", "user")
         content = message.get("content", "")
         parts.append(f"{role}: {content}")
