@@ -144,6 +144,17 @@ class LoopKVCache:
             self._ensure(end, preserve=self.capacity)
             self._eval_storage()
 
+    def decode_step(self, compiled, token: mx.array, offset: mx.array) -> mx.array:
+        """Pass only this policy's storage through the compiled graph."""
+        if self.keys_q is None:
+            logits, self.keys, self.values = compiled(token, offset, self.keys, self.values)
+        else:
+            logits, self.keys_q, self.values_q, self.k_scale, self.v_scale = compiled(
+                token, offset, self.keys_q, self.values_q, self.k_scale, self.v_scale
+            )
+        self.advance(1)
+        return logits
+
     def _compact_to_last(self) -> None:
         """Drop non-final loop planes after prefill. Decode reads the last loop."""
         if self.family == "ouro":
@@ -306,6 +317,21 @@ def _quantize_kv(x: mx.array) -> tuple[mx.array, mx.array]:
     scale = mx.maximum(scale, 1e-8)
     q = mx.clip(mx.round(xf / scale), -127, 127).astype(mx.int8)
     return q, scale
+
+
+def update_decode_plane(plane, data: mx.array, start: mx.array):
+    """Functional update for a dense plane or an (int8 data, float32 scale) pair.
+
+    Return the persistent state and the temporary attention input separately.
+    """
+    if isinstance(plane, tuple):
+        q, scales = plane
+        q_data, scale = _quantize_kv(data)
+        q = mx.slice_update(q, q_data, start_indices=start, axes=(2,))
+        scales = mx.slice_update(scales, scale, start_indices=start, axes=(2,))
+        return (q, scales), (q.astype(mx.float32) * scales).astype(data.dtype)
+    plane = mx.slice_update(plane, data.astype(plane.dtype), start_indices=start, axes=(2,))
+    return plane, plane
 
 
 def plan_planes(

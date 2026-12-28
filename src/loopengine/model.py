@@ -12,7 +12,7 @@ from weakref import proxy
 
 import mlx.core as mx
 
-from loopengine.cache import LoopKVCache, plan_planes
+from loopengine.cache import LoopKVCache, plan_planes, update_decode_plane
 from loopengine.halt import gate_should_exit, latent_should_exit
 from loopengine.ops import Embedding, Linear, attention, rms_norm, swiglu
 from loopengine.weights import load_weight_map, take_embedding, take_linear, take_norm
@@ -151,8 +151,7 @@ class LoopModel:
         """
         if self.family != "ouro":
             raise ValueError("compiled decode is implemented for Ouro")
-        if cache.policy == "kv_int8":
-            raise ValueError("compiled decode keeps the eager path for kv_int8")
+        quantized = cache.policy == "kv_int8"
         if grow:
             cache.reserve(cache.offset + 1)
         else:
@@ -162,10 +161,20 @@ class LoopModel:
         # itself here would retain the last request's entire KV allocation.
         planes = tuple(cache.plane_for(i) for i in range(loops * self.n_layers))
 
-        def step(model, token, offset, keys, values):
-            return model._decode_ouro_compiled(token, offset, keys, values, planes, loops, capacity)
+        def step(model, token, offset, keys, values, *scales):
+            if quantized:
+                keys = list(zip(keys, scales[0], strict=True))
+                values = list(zip(values, scales[1], strict=True))
+            logits, keys, values = model._decode_ouro_compiled(
+                token, offset, keys, values, planes, loops, capacity
+            )
+            if quantized:
+                kq, ks = zip(*keys, strict=True)
+                vq, vs = zip(*values, strict=True)
+                return logits, list(kq), list(vq), list(ks), list(vs)
+            return logits, keys, values
 
-        return self.compiled_step(("decode", loops, capacity, planes), step)
+        return self.compiled_step(("decode", loops, capacity, planes, quantized), step)
 
     def _decode_ouro_compiled(self, token, offset, keys, values, planes, loops, capacity):
         cfg = self.config
@@ -605,10 +614,10 @@ def _ouro_block_compiled(h, layer, key, value, offset, mask, theta, eps, n_heads
     start = offset.reshape(1) if offset.ndim == 0 else offset
     # A shared plane can overwrite the same offset each loop: only the
     # prefix before this position and the current loop's KV are visible.
-    key = mx.slice_update(key, k.astype(key.dtype), start_indices=start, axes=(2,))
-    value = mx.slice_update(value, v.astype(value.dtype), start_indices=start, axes=(2,))
+    key, attn_k = update_decode_plane(key, k, start)
+    value, attn_v = update_decode_plane(value, v, start)
     out = mx.fast.scaled_dot_product_attention(
-        q, key, value, scale=head_dim**-0.5, mask=mask
+        q, attn_k, attn_v, scale=head_dim**-0.5, mask=mask
     )
     out = out.transpose(0, 2, 1, 3).reshape(batch, seq, n_heads * head_dim)
     x = layer.o_proj(out)

@@ -182,7 +182,6 @@ class Engine:
             config.max_tokens > 1
             and self.model.family == "ouro"
             and config.halt == "off"
-            and config.cache_policy != "kv_int8"
         ):
             compiled = self.model.compile_ouro_decode(cache, loops, grow=True)
             offset = mx.array(cache.offset, dtype=mx.int32)
@@ -202,11 +201,8 @@ class Engine:
                 if compiled is not None:
                     if cache.offset == cache.capacity:
                         compiled = self.model.compile_ouro_decode(cache, loops, grow=True)
-                    logits, cache.keys, cache.values = compiled(
-                        step, offset, cache.keys, cache.values
-                    )
+                    logits = cache.decode_step(compiled, step, offset)
                     offset = offset + 1
-                    cache.advance(1)
                 else:
                     logits, stats = self.model.forward(
                         step, cache, loops, halt=config.halt, halt_threshold=config.halt_threshold

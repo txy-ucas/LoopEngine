@@ -194,3 +194,22 @@ def test_growing_compiled_decode_matches_fixed_capacity(engine, policy):
         return mx.concatenate(logits, axis=1)
 
     assert mx.allclose(run(True), run(False), atol=1e-3).item()
+
+
+def test_compiled_int8_uses_only_quantized_buffers(engine):
+    model = engine.model
+    prompt = mx.array([[7, 5, 6, 2, 9]], dtype=mx.int32)
+    caches = [model.make_cache(36, "kv_int8", 2, 2) for _ in range(2)]
+    for cache in caches:
+        model.forward(prompt, cache, 2)
+        cache.begin_decode()
+    compiled, eager = caches
+    fn = model.compile_ouro_decode(compiled, 2)
+    for token_id in [7, 0, 9]:
+        token = mx.array([[token_id]], dtype=mx.int32)
+        expected, _ = model.forward(token, eager, 2)
+        actual = compiled.decode_step(fn, token, mx.array(compiled.offset))
+        assert compiled.offset == eager.offset
+        assert mx.allclose(actual, expected, atol=1e-3).item()
+        assert compiled.allocated_bytes() == compiled.capacity * compiled.bytes_per_token
+        assert all(x is None for x in compiled.keys + compiled.values)
