@@ -45,7 +45,7 @@ class Engine:
         self.prefix_cache = RadixPrefixCache()
 
     @classmethod
-    def from_dir(cls, model_dir: str | Path, tokenizer_kind: str | None = None) -> "Engine":
+    def from_dir(cls, model_dir: str | Path, tokenizer_kind: str | None = None) -> Engine:
         model_dir = Path(model_dir)
         model = load_model(model_dir)
         kind = tokenizer_kind or ("byte" if model.config.get("tokenizer") == "byte" else "hf")
@@ -179,7 +179,7 @@ class Engine:
             and config.halt == "off"
             and config.cache_policy != "kv_int8"
         ):
-            compiled = self.model.compile_ouro_decode(cache, loops)
+            compiled = self.model.compile_ouro_decode(cache, loops, grow=True)
             offset = mx.array(cache.offset, dtype=mx.int32)
 
         generated: list[int] = []
@@ -195,6 +195,8 @@ class Engine:
             if i + 1 < config.max_tokens:
                 step = token.reshape(1, 1)
                 if compiled is not None:
+                    if cache.offset == cache.capacity:
+                        compiled = self.model.compile_ouro_decode(cache, loops, grow=True)
                     logits, cache.keys, cache.values = compiled(
                         step, offset, cache.keys, cache.values
                     )

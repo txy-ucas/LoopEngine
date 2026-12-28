@@ -111,3 +111,86 @@ def test_fixed_exit_commits_current_token(engine, policy):
 def test_invalid_config(invalid):
     with pytest.raises(ValueError):
         GenerateConfig(**invalid).validate()
+
+
+def test_decode_graph_depends_only_on_layout(engine):
+    import weakref
+
+    model = engine.model
+    first = model.make_cache(32, "full", 4, 4)
+    first.begin_decode()
+    fn = model.compile_ouro_decode(first, 4)
+    ref = weakref.ref(first)
+    del first
+    assert ref() is None
+    other = model.make_cache(32, "full", 4, 4)
+    other.begin_decode()
+    assert model.compile_ouro_decode(other, 4) is fn
+    ring = model.make_cache(32, "ring", 4, 2)
+    ring.begin_decode()
+    assert model.compile_ouro_decode(ring, 4) is not fn
+
+
+def test_compiled_graphs_are_bounded_and_released():
+    import gc
+    import weakref
+
+    from loopengine.model import MAX_COMPILED_STEPS
+
+    engine = Engine.from_dir(TINY)
+    ref = weakref.ref(engine.model)
+    for size in range(MAX_COMPILED_STEPS + 1):
+        engine.model.compile_ouro_branch_loop(1, size + 1)
+    assert len(engine.model._compiled) == MAX_COMPILED_STEPS
+    engine.generate("sample", GenerateConfig(max_tokens=6, speculate=True))
+    del engine
+    gc.collect()
+    assert ref() is None
+
+
+@pytest.mark.parametrize("speculate", [True, False])
+def test_large_budget_does_not_reserve_until_needed(engine, monkeypatch, speculate):
+    from loopengine.cache import STEP, LoopKVCache
+
+    prompt = "early stop"
+    first = engine.generate(prompt, GenerateConfig(max_tokens=1))
+    engine.tokenizer.eos_id = first.token_ids[0]
+    seen = []
+    ensure = LoopKVCache._ensure
+
+    def capture(cache, end, **kwargs):
+        ensure(cache, end, **kwargs)
+        seen.append(cache.capacity)
+
+    monkeypatch.setattr(LoopKVCache, "_ensure", capture)
+    r = engine.generate(
+        prompt, GenerateConfig(max_tokens=4 * STEP, speculate=speculate)
+    )
+    assert r.token_ids == first.token_ids
+    assert max(seen) == STEP
+
+
+@pytest.mark.parametrize("policy", ["full", "decode_last", "ring"])
+def test_growing_compiled_decode_matches_fixed_capacity(engine, policy):
+    from loopengine.cache import STEP
+
+    model = engine.model
+    tokens = mx.arange(STEP - 2)[None, :] % 256
+
+    def run(grow):
+        cache = model.make_cache(STEP + 5, policy, 3, 2)
+        model.forward(tokens, cache, 3)
+        cache.begin_decode()
+        logits = []
+        step = model.compile_ouro_decode(cache, 3, grow=grow)
+        for i in range(6):
+            if cache.offset == cache.capacity:
+                step = model.compile_ouro_decode(cache, 3, grow=grow)
+            out, cache.keys, cache.values = step(
+                mx.array([[i]]), mx.array(cache.offset), cache.keys, cache.values
+            )
+            cache.advance(1)
+            logits.append(out)
+        return mx.concatenate(logits, axis=1)
+
+    assert mx.allclose(run(True), run(False), atol=1e-3).item()

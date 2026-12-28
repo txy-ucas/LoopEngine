@@ -49,3 +49,15 @@ def test_int8_import_and_uncommitted_read():
     assert cache.allocated_bytes() == 8 * 2 * (128 + 4)
     with pytest.raises(ValueError):
         cache.export_span(0, 3)
+
+
+def test_reserve_keeps_in_flight_speculative_rows():
+    cache = LoopKVCache(1, 1, 1, STEP + 1, 4, mx.float32)
+    k = mx.ones((1, 1, STEP, 4))
+    cache.attend(0, k, -k, 0, commit=True)
+    cache.advance(STEP - 3)
+    cache.reserve(STEP + 1)
+    assert cache.capacity == STEP + 1
+    assert cache.offset == STEP - 3
+    assert mx.array_equal(cache.keys[0][:, :, :STEP, :], k).item()
+    assert mx.array_equal(cache.values[0][:, :, :STEP, :], -k).item()

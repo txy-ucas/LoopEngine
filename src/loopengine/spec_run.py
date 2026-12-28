@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import mlx.core as mx
 
-from loopengine.speculate import SpecStats
 from loopengine.spec_device import flatten_state, init_state, spec_step, unflatten_state
-
-
-_COMPILED = {}
+from loopengine.speculate import SpecStats
 
 
 def device_decode(model, cache, first_token, max_tokens, loops, eos_id, stop_on_eos, draft_depth, chunk_k):
@@ -84,17 +81,11 @@ def _read_pending(pending, max_tokens, eos_id, stop_on_eos):
 
 
 def _compiled_step(model, meta, loops, draft_depth, max_tokens, eos_id, capacity):
-    key = (id(model), loops, draft_depth, max_tokens, eos_id, capacity)
-    fn = _COMPILED.get(key)
-    if fn is not None:
-        return fn
-
-    def one(*arrays):
+    key = ("device", loops, draft_depth, max_tokens, eos_id, capacity)
+    def one(model, *arrays):
         state = unflatten_state(arrays, meta)
         state = spec_step(model, state, loops, draft_depth, max_tokens, eos_id, capacity)
         flat, _ = flatten_state(state)
         return flat
 
-    fn = mx.compile(one)
-    _COMPILED[key] = fn
-    return fn
+    return model.compiled_step(key, one)

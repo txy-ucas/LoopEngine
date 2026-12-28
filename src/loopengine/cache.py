@@ -138,6 +138,12 @@ class LoopKVCache:
         self._ensure(self.max_seq)
         self._eval_storage()
 
+    def reserve(self, end: int) -> None:
+        """Grow on demand, preserving in-flight speculative positions as well as committed KV."""
+        if end > self.capacity:
+            self._ensure(end, preserve=self.capacity)
+            self._eval_storage()
+
     def _compact_to_last(self) -> None:
         """Drop non-final loop planes after prefill. Decode reads the last loop."""
         if self.family == "ouro":
@@ -228,7 +234,7 @@ class LoopKVCache:
         self.offset = length
         self._eval_storage()
 
-    def _ensure(self, end: int) -> None:
+    def _ensure(self, end: int, *, preserve: int | None = None) -> None:
         if end <= self.capacity:
             return
         new_cap = ((end + STEP - 1) // STEP) * STEP
@@ -237,15 +243,16 @@ class LoopKVCache:
             raise ValueError(f"sequence length {end} exceeds cache capacity {self.max_seq}")
         shape = (self.batch, self.n_kv_heads, new_cap, self.head_dim)
         scale_shape = (*shape[:-1], 1)
+        live = self.offset if preserve is None else preserve
         for plane in range(self.n_planes):
             if self.keys_q is None:
-                self.keys[plane] = _grow(self.keys[plane], shape, self.dtype, self.offset)
-                self.values[plane] = _grow(self.values[plane], shape, self.dtype, self.offset)
+                self.keys[plane] = _grow(self.keys[plane], shape, self.dtype, live)
+                self.values[plane] = _grow(self.values[plane], shape, self.dtype, live)
             else:
-                self.keys_q[plane] = _grow(self.keys_q[plane], shape, mx.int8, self.offset)
-                self.values_q[plane] = _grow(self.values_q[plane], shape, mx.int8, self.offset)
-                self.k_scale[plane] = _grow(self.k_scale[plane], scale_shape, mx.float32, self.offset)
-                self.v_scale[plane] = _grow(self.v_scale[plane], scale_shape, mx.float32, self.offset)
+                self.keys_q[plane] = _grow(self.keys_q[plane], shape, mx.int8, live)
+                self.values_q[plane] = _grow(self.values_q[plane], shape, mx.int8, live)
+                self.k_scale[plane] = _grow(self.k_scale[plane], scale_shape, mx.float32, live)
+                self.v_scale[plane] = _grow(self.v_scale[plane], scale_shape, mx.float32, live)
         self.capacity = new_cap
 
     def _write(self, plane: int, k: mx.array, v: mx.array, offset: int) -> None:
