@@ -38,6 +38,21 @@ class GenerateConfig:
             raise ValueError(f"unknown cache policy {self.cache_policy!r}")
         if self.halt not in HALT_MODES:
             raise ValueError(f"unknown halt mode {self.halt!r}")
+        for name in (
+            "stop_on_eos",
+            "reuse_prefix",
+            "speculate",
+            "second_draft",
+            "device_spec",
+            "spec_dynamic",
+        ):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be a boolean")
+        for name in ("temperature", "top_p", "halt_threshold", "spec_prob", "spec_margin"):
+            if type(getattr(self, name)) not in (float, int):
+                raise ValueError(f"{name} must be a number")
+        if type(self.seed) is not int:
+            raise ValueError("seed must be an integer")
         for name in ("max_tokens", "loops", "ring_slots", "prefill_chunk", "draft_depth", "spec_k"):
             value = getattr(self, name)
             if name == "loops" and value is None:

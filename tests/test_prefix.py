@@ -81,7 +81,7 @@ def test_exact_repeat_counts_once_and_skips_export(monkeypatch):
 def test_incompatible_prefix_never_leaks_between_requests(changed):
     engine = Engine.from_dir(TINY)
     prompt = "Loop transformers reuse"
-    fields = dict(max_tokens=3, loops=2)
+    fields = {"max_tokens": 3, "loops": 2}
     engine.generate(prompt, GenerateConfig(**fields, reuse_prefix=True))
     fields.update(changed)
     request = prompt + " weights"

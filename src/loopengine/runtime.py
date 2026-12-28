@@ -29,6 +29,7 @@ class GenerateResult:
     halt_count: int
     reused_tokens: int = 0
     extras: dict = field(default_factory=dict)
+    allocated_cache_bytes: int = 0
 
     @property
     def decode_tok_s(self) -> float:
@@ -104,6 +105,7 @@ class Engine:
                 text="", token_ids=[], prompt_tokens=len(ids), generated_tokens=0,
                 prefill_s=prefill_s, decode_s=0.0, loops=loops, cache_policy=config.cache_policy,
                 cache_bytes=cache.memory_bytes(), mean_loops=0.0, halt_count=0, reused_tokens=reused,
+                allocated_cache_bytes=cache.allocated_bytes(),
             )
         use_spec = (
             config.speculate
@@ -159,6 +161,7 @@ class Engine:
                 loops=loops,
                 cache_policy=config.cache_policy,
                 cache_bytes=cache.memory_bytes(),
+                allocated_cache_bytes=cache.allocated_bytes(),
                 mean_loops=loops,
                 halt_count=halts,
                 reused_tokens=reused,
@@ -232,6 +235,7 @@ class Engine:
             loops=loops,
             cache_policy=config.cache_policy,
             cache_bytes=cache.memory_bytes(),
+            allocated_cache_bytes=cache.allocated_bytes(),
             mean_loops=decode_loops / len(generated),
             halt_count=halts,
             reused_tokens=reused,

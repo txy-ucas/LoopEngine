@@ -6,14 +6,11 @@ import argparse
 import json
 from pathlib import Path
 
-from huggingface_hub import snapshot_download
-
 from loopengine.bench import run_bench
-from loopengine.config import GenerateConfig
+from loopengine.config import CACHE_POLICIES, HALT_MODES, GenerateConfig
 from loopengine.device import device_report, memory_bytes
 from loopengine.runtime import Engine
 from loopengine.server import serve
-from loopengine.train import train_tiny
 
 ROOT = Path(__file__).resolve().parents[2]
 TINY_DIR = ROOT / "models" / "tiny-loop"
@@ -41,21 +38,19 @@ def main(argv: list[str] | None = None) -> None:
     p_pull.add_argument("name", choices=sorted(PRESETS))
 
     p_gen = sub.add_parser("generate", help="generate text")
-    _add_runtime_flags(p_gen)
+    _add_generation_flags(p_gen)
     p_gen.add_argument("--prompt", required=True)
     p_gen.add_argument("--chat", action="store_true")
-    p_gen.add_argument("--max-tokens", type=int, default=64)
-    p_gen.add_argument("--temperature", type=float, default=0.0)
-    p_gen.add_argument("--seed", type=int, default=0)
-    p_gen.add_argument("--reuse-prefix", action="store_true")
 
     p_bench = sub.add_parser("bench", help="compare cache policies and loop depth")
     _add_runtime_flags(p_bench)
+    p_bench.set_defaults(cache=None, ring_slots=2)
     p_bench.add_argument("--prompt", default="Looped transformers reuse the same weights.")
     p_bench.add_argument("--max-tokens", type=int, default=24)
+    p_bench.add_argument("--repeat", type=int, default=1, help="timed runs per mode after warmup")
 
     p_serve = sub.add_parser("serve", help="serve a local OpenAI-compatible API")
-    _add_runtime_flags(p_serve)
+    _add_generation_flags(p_serve)
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8080)
 
@@ -64,6 +59,8 @@ def main(argv: list[str] | None = None) -> None:
         print(json.dumps(device_report(), indent=2))
         return
     if args.cmd == "train-tiny":
+        from loopengine.train import train_tiny
+
         stats = train_tiny(CORPUS, args.out, steps=args.steps)
         print(json.dumps(stats, indent=2))
         return
@@ -71,43 +68,90 @@ def main(argv: list[str] | None = None) -> None:
         _pull(args.name)
         return
 
-    engine = _load_engine(args.model)
-    if args.cmd == "generate":
-        cfg = GenerateConfig(
+    if args.cmd == "bench":
+        if args.repeat < 1:
+            parser.error("--repeat must be >= 1")
+        engine = _load_engine(args.model)
+        report = run_bench(
+            engine,
+            args.prompt,
             max_tokens=args.max_tokens,
             loops=args.loops,
-            cache_policy=args.cache,
+            policy=args.cache,
             ring_slots=args.ring_slots,
+            repeat=args.repeat,
             halt=args.halt,
             halt_threshold=args.halt_threshold,
-            temperature=args.temperature,
-            seed=args.seed,
-            reuse_prefix=args.reuse_prefix,
         )
+        print(json.dumps(report, indent=2))
+        return
+
+    cfg = GenerateConfig(
+        max_tokens=args.max_tokens,
+        loops=args.loops,
+        cache_policy=args.cache,
+        ring_slots=args.ring_slots,
+        halt=args.halt,
+        halt_threshold=args.halt_threshold,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        seed=args.seed,
+        prefill_chunk=args.prefill_chunk,
+        reuse_prefix=args.reuse_prefix,
+        speculate=args.speculate,
+        spec_margin=args.spec_margin,
+        spec_prob=args.spec_prob,
+        spec_dynamic=args.spec_dynamic,
+    )
+    try:
+        cfg.validate()
+    except ValueError as exc:
+        parser.error(str(exc))
+    engine = _load_engine(args.model)
+    if args.cmd == "generate":
         result = engine.generate(args.prompt, cfg, chat=args.chat)
         print(result.text)
         print(
             f"\n[{result.prompt_tokens} prompt tok, {result.generated_tokens} gen tok, "
             f"prefill {result.prefill_s:.3f}s, decode {result.decode_tok_s:.2f} tok/s, "
-            f"cache {result.cache_bytes/1e6:.2f} MB, mean loops {result.mean_loops:.2f}]",
+            f"cache {result.cache_bytes / 1e6:.2f} MB live / {result.allocated_cache_bytes / 1e6:.2f} MB allocated, "
+            f"mean loops {result.mean_loops:.2f}]",
             flush=True,
         )
-        return
-    if args.cmd == "bench":
-        report = run_bench(engine, args.prompt, max_tokens=args.max_tokens, loops=args.loops)
-        print(json.dumps(report, indent=2))
+        if cfg.speculate:
+            print(json.dumps(result.extras) if result.extras else "[speculation inactive]")
         return
     if args.cmd == "serve":
-        serve(engine, host=args.host, port=args.port)
+        serve(engine, host=args.host, port=args.port, defaults=cfg)
 
 
 def _add_runtime_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--model", default=str(TINY_DIR), help="model directory, or tiny / ouro-1.4b-4bit")
     parser.add_argument("--loops", type=int, default=None)
-    parser.add_argument("--cache", default="full", choices=["full", "decode_last", "ring", "kv_int8"])
+    parser.add_argument("--cache", default="full", choices=CACHE_POLICIES)
     parser.add_argument("--ring-slots", type=int, default=4)
-    parser.add_argument("--halt", default="off", choices=["off", "gate", "latent", "fixed"])
+    parser.add_argument("--halt", default="off", choices=HALT_MODES)
     parser.add_argument("--halt-threshold", type=float, default=1.0)
+
+
+def _add_generation_flags(parser: argparse.ArgumentParser) -> None:
+    _add_runtime_flags(parser)
+    parser.add_argument("--max-tokens", type=int, default=64)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--prefill-chunk", type=int, default=256)
+    parser.add_argument(
+        "--reuse-prefix", action="store_true", help="reuse prefixes within this engine process"
+    )
+    parser.add_argument("--speculate", action="store_true", help="use LoopSpec for greedy full-cache Ouro")
+    parser.add_argument(
+        "--spec-margin", type=float, default=0.0, help="minimum top-1 minus top-2 probability"
+    )
+    parser.add_argument("--spec-prob", type=float, default=0.0, help="minimum top-1 probability")
+    parser.add_argument(
+        "--spec-dynamic", action="store_true", help="pause drafts when recent acceptance is low"
+    )
 
 
 def _load_engine(model: str) -> Engine:
@@ -129,6 +173,8 @@ def _resolve_model(model: str) -> Path:
 
 
 def _pull(name: str) -> Path:
+    from huggingface_hub import snapshot_download
+
     repo = PRESETS[name]
     dest = HF_DIR / name
     if name == "huginn-0125" and memory_bytes() and memory_bytes() < 20 * 1024**3:
